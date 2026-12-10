@@ -7,6 +7,9 @@ on:
 
 jobs:
   build:
+    # GitHub checks permissions even for the reusable workflow?s skipped publish jobs.
+    permissions:
+      contents: write
     uses: ./.github/workflows/flutter-build.yml
     with:
       poolai-candidate: true
