@@ -2516,6 +2516,40 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+        // These values ship inside the binary; external custom.txt still requires
+        // the upstream signature in an ordinary build.
+        config::BUILTIN_SETTINGS
+            .write()
+            .unwrap()
+            .insert("poolai-product-name".to_owned(), "PoolAIDesk".to_owned());
+        config::OVERWRITE_SETTINGS.write().unwrap().extend(
+            [
+                (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, "43.153.170.115:21116"),
+                (keys::OPTION_RELAY_SERVER, "43.153.170.115:21117"),
+                (keys::OPTION_KEY, "izdZmXyArP0CnMQGVvRAb2wvoRkR7dyizvUNaJ0yeCM="),
+                (keys::OPTION_APPROVE_MODE, "click"),
+                (keys::OPTION_DIRECT_SERVER, "N"),
+                (keys::OPTION_ENABLE_TRUSTED_DEVICES, "N"),
+                (keys::OPTION_ENABLE_TERMINAL, "N"),
+                (keys::OPTION_ENABLE_TUNNEL, "N"),
+                (keys::OPTION_ENABLE_FILE_TRANSFER, "N"),
+                (keys::OPTION_ENABLE_CLIPBOARD, "N"),
+                (keys::OPTION_ENABLE_CAMERA, "N"),
+                (keys::OPTION_ENABLE_REMOTE_RESTART, "N"),
+                (keys::OPTION_ENABLE_REMOTE_PRINTER, "N"),
+                (keys::OPTION_ALLOW_AUTO_UPDATE, "N"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        config::OVERWRITE_LOCAL_SETTINGS
+            .write()
+            .unwrap()
+            .insert(keys::OPTION_ENABLE_CHECK_UPDATE.to_owned(), "N".to_owned());
+        return;
+    }
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());

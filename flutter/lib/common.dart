@@ -3060,8 +3060,13 @@ int versionCmp(String v1, String v2) {
   return bind.versionToNumber(v: v1) - bind.versionToNumber(v: v2);
 }
 
+String get desktopProductName {
+  final name = bind.mainGetBuildinOption(key: 'poolai-product-name');
+  return name.isEmpty ? bind.mainGetAppNameSync() : name;
+}
+
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  final name = desktopProductName;
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;
