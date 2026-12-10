@@ -390,7 +390,12 @@ fn update_daemon_agent(agent_plist_file: String, update_source: UpdateSource) ->
 
 fn correct_app_name(s: &str) -> String {
     let mut s = s.to_owned();
-    if let Some(bundleid) = get_bundle_id() {
+    let bundle_id = if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+        Some("chat.poolai.desk".to_owned())
+    } else {
+        get_bundle_id()
+    };
+    if let Some(bundleid) = bundle_id {
         s = s.replace("com.carriez.rustdesk", &bundleid);
     }
     s = s.replace("rustdesk", &crate::get_app_name().to_lowercase());
