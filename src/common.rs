@@ -2518,6 +2518,10 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 pub fn load_custom_client() {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+        #[cfg(target_os = "macos")]
+        {
+            *config::APP_NAME.write().unwrap() = "PoolAIDesk".to_owned();
+        }
         // These values ship inside the binary; external custom.txt still requires
         // the upstream signature in an ordinary build.
         config::BUILTIN_SETTINGS
