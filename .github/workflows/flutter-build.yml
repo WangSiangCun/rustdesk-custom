@@ -250,6 +250,15 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Ensure unzip is available for Flutter SDK setup
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            choco install unzip --yes --no-progress --limit-output
+          fi
+          command -v unzip
+
       - name: Install flutter
         id: flutter
         # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
@@ -261,6 +270,17 @@ jobs:
           channel: "stable"
           flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
           architecture: x64
+
+      - name: Verify x64 Flutter SDK was extracted
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: pwsh
+        run: |
+          $flutter = Join-Path $env:FLUTTER_ROOT 'bin\flutter.bat'
+          if (!(Test-Path -LiteralPath $flutter -PathType Leaf)) {
+            throw "Flutter SDK missing after setup: $flutter"
+          }
+          & $flutter --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Force arm64 Dart SDK + engine
         # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
