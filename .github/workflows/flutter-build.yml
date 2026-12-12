@@ -194,6 +194,9 @@ jobs:
   build-for-windows-flutter:
     permissions:
       contents: read
+    # PoolAIDesk distributes x64 Windows builds; the hosted ARM runner's
+    # arm64 Flutter engine bootstrap is currently unavailable.
+    if: ${{ !inputs.poolai-candidate || matrix.job.target == 'x86_64-pc-windows-msvc' }}
     name: ${{ matrix.job.target }}
     needs: [build-RustDeskTempTopMostWindow, generate-bridge]
     runs-on: ${{ matrix.job.os }}
