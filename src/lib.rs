@@ -78,3 +78,6 @@ pub mod privacy_mode;
 pub mod virtual_display_manager;
 
 mod kcp_stream;
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+mod poolai_desk_account;

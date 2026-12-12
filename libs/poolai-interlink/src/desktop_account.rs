@@ -1,0 +1,496 @@
+//! Process-local device login for the desktop UI. Browser credentials never pass
+//! through this module. Only the signed native client can redeem enrollment.
+
+use super::{
+    now, CloudClient, Device, Enrollment, Error, Exchange, Hello, Identity, PublicStatus, Result,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+const APPROVAL_BUDGET: Duration = Duration::from_secs(170);
+
+struct Pending {
+    id: String,
+    enrollment: Enrollment,
+    expires: Instant,
+    previous: Option<Device>,
+}
+
+#[derive(Serialize)]
+pub struct BrowserApproval {
+    pub authorization_url: String,
+    pub public_key: String,
+}
+
+#[derive(Default)]
+pub struct DesktopAccount {
+    pending: Option<Pending>,
+    identity: Option<Identity>,
+    incoming_blocked: bool,
+}
+
+/// Wire payload, never an account/status response and never a saved password.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionClaim {
+    grant: String,
+    proof: String,
+}
+
+/// Owned by an accepted connection; deliberately neither Debug nor Serialize.
+pub struct ConnectionLease {
+    token: Zeroizing<String>,
+    local_session: Zeroizing<String>,
+}
+
+impl DesktopAccount {
+    pub fn restore(sealed: &str, host_secret: &[u8]) -> Result<Self> {
+        Ok(Self {
+            identity: Some(Identity::open(sealed, host_secret, now()?)?),
+            ..Self::default()
+        })
+    }
+
+    pub fn seal(&self, host_secret: &[u8]) -> Result<Option<String>> {
+        if self.incoming_blocked {
+            return Ok(None);
+        }
+        self.identity
+            .as_ref()
+            .map(|identity| identity.seal(host_secret))
+            .transpose()
+    }
+
+    pub async fn begin(
+        &mut self,
+        cloud: &CloudClient,
+        remote_id: String,
+    ) -> Result<BrowserApproval> {
+        self.expire();
+        if self.identity.is_some() {
+            // Switching accounts must first revoke the old device session.
+            return Err(Error::Denied);
+        }
+        let enrollment = Enrollment::new(remote_id, "PoolAIDesk".to_owned(), false)?;
+        self.start(cloud, enrollment, None).await
+    }
+
+    async fn start(
+        &mut self,
+        cloud: &CloudClient,
+        enrollment: Enrollment,
+        previous: Option<Device>,
+    ) -> Result<BrowserApproval> {
+        self.cancel();
+        let expires = Instant::now() + APPROVAL_BUDGET;
+        let start = cloud.start(&enrollment).await?;
+        let approval = BrowserApproval {
+            authorization_url: start.authorization_url,
+            public_key: enrollment.request().public_key.clone(),
+        };
+        self.pending = Some(Pending {
+            id: start.request_id,
+            enrollment,
+            expires,
+            previous,
+        });
+        Ok(approval)
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    pub async fn poll(&mut self, cloud: &CloudClient) -> Result<Option<PublicStatus>> {
+        self.expire();
+        let pending = self.pending.as_ref().ok_or(Error::Expired)?;
+        match cloud.exchange(&pending.id, &pending.enrollment).await {
+            Ok(Exchange::Pending) => Ok(None),
+            Ok(Exchange::Approved(device)) => self.accept(device).map(Some),
+            Err(error) => {
+                if matches!(error, Error::Denied | Error::Unauthorized | Error::Protocol) {
+                    self.cancel();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn accept(&mut self, device: Device) -> Result<PublicStatus> {
+        // Check the deadline again after I/O; never adopt an expired transaction.
+        self.expire();
+        let pending = self.pending.take().ok_or(Error::Expired)?;
+        let at = now()?;
+        if let Some(previous) = pending.previous {
+            let current = self.identity.as_ref().ok_or(Error::Unauthorized)?.device();
+            if current.session != previous.session
+                || current.id != previous.id
+                || current.revision != previous.revision
+                || device.id != previous.id
+                || device.account_id != previous.account_id
+                || device.account_version != previous.account_version
+                || device.session == previous.session
+                || !device.incoming
+            {
+                return Err(Error::Denied);
+            }
+        } else if self.identity.is_some() || device.incoming {
+            return Err(Error::Denied);
+        }
+        let identity = pending.enrollment.accept(device, at)?;
+        let status = identity.public_status(at);
+        self.identity = Some(identity);
+        self.incoming_blocked = false;
+        Ok(status)
+    }
+
+    pub async fn current(&mut self, cloud: &CloudClient) -> Result<Option<PublicStatus>> {
+        self.expire();
+        let Some(identity) = self.identity.as_mut() else {
+            return Ok(None);
+        };
+        match cloud.signed(identity, "current", &json!({})).await {
+            Ok(response) => {
+                let device = serde_json::from_value(response).map_err(|_| Error::Protocol)?;
+                let at = now()?;
+                identity.apply_current(device, at)?;
+                Ok(self.status(at))
+            }
+            Err(Error::Unauthorized) => {
+                self.identity = None;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn logout(&mut self, cloud: &CloudClient) -> Result<()> {
+        self.block_incoming();
+        self.expire();
+        if let Some(identity) = self.identity.as_ref() {
+            match cloud.signed(identity, "logout", &json!({})).await {
+                Ok(body) if body.get("ok").and_then(|ok| ok.as_bool()) == Some(true) => {}
+                Err(Error::Unauthorized) => {} // Server confirms this session is no longer valid.
+                Ok(_) => return Err(Error::Protocol),
+                Err(error) => return Err(error), // Keep the identity for a retry; don't report success.
+            }
+        }
+        self.identity = None;
+        Ok(())
+    }
+
+    /// Enabling incoming access always starts a new browser approval for the
+    /// same signed-in device. No peer or settings write can enable this locally.
+    pub async fn begin_incoming(&mut self, cloud: &CloudClient) -> Result<BrowserApproval> {
+        self.expire();
+        let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        if self.incoming_allowed() {
+            return Err(Error::Denied);
+        }
+        let enrollment = identity.reapprove_incoming()?;
+        let previous = identity.device().clone();
+        self.start(cloud, enrollment, Some(previous)).await
+    }
+
+    pub fn incoming_allowed(&self) -> bool {
+        !self.incoming_blocked
+            && self
+                .identity
+                .as_ref()
+                .is_some_and(|identity| now().is_ok_and(|at| identity.public_status(at).incoming))
+    }
+
+    fn block_incoming(&mut self) {
+        self.incoming_blocked = true;
+        self.cancel();
+    }
+
+    fn status(&self, at: i64) -> Option<PublicStatus> {
+        let mut status = self.identity.as_ref()?.public_status(at);
+        status.incoming &= !self.incoming_blocked;
+        Some(status)
+    }
+
+    /// Stop local authorization before attempting the remote mutation. A
+    /// transport error leaves it blocked and is returned to the caller to retry.
+    pub async fn disable_incoming(&mut self, cloud: &CloudClient) -> Result<Option<PublicStatus>> {
+        self.block_incoming();
+        self.expire();
+        let Some(identity) = self.identity.as_mut() else {
+            return Ok(None);
+        };
+        if !identity.device().incoming {
+            return Ok(self.status(now()?));
+        }
+        match cloud.signed(identity, "disable", &json!({})).await {
+            Ok(body) if body.get("ok").and_then(|value| value.as_bool()) == Some(true) => {}
+            Err(Error::Unauthorized) => {
+                self.identity = None;
+                return Ok(None);
+            }
+            Ok(_) => return Err(Error::Protocol),
+            Err(error) => return Err(error),
+        }
+        let status = self.current(cloud).await?;
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.device().incoming)
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(status)
+    }
+
+    /// Only callers which have verified the encrypted transport provide its
+    /// binding. No value carried in a peer message may substitute for it.
+    pub fn offer(&self, channel_binding: [u8; 32]) -> Result<Hello> {
+        if !self.incoming_allowed() {
+            return Err(Error::Denied);
+        }
+        let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        identity.hello(channel_binding, now()?)
+    }
+
+    pub async fn claim_for(
+        &self,
+        cloud: &CloudClient,
+        hello: &Hello,
+        channel_binding: [u8; 32],
+    ) -> Result<ConnectionClaim> {
+        hello.require_binding(channel_binding, now()?)?;
+        let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        let issued = cloud
+            .signed(identity, "issue", &json!({"hello":hello}))
+            .await?;
+        let grant = issued
+            .get("grant")
+            .and_then(|v| v.as_str())
+            .ok_or(Error::Protocol)?;
+
+        let proof = identity.claim(grant, hello, now()?)?;
+        Ok(ConnectionClaim {
+            grant: grant.into(),
+            proof,
+        })
+    }
+
+    pub async fn redeem_for(
+        &self,
+        cloud: &CloudClient,
+        hello: &Hello,
+        claim: &ConnectionClaim,
+        channel_binding: [u8; 32],
+    ) -> Result<ConnectionLease> {
+        if !self.incoming_allowed() {
+            return Err(Error::Denied);
+        }
+        hello.require_binding(channel_binding, now()?)?;
+        let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        hello.verify(identity.device(), now()?)?;
+        let redeemed = cloud
+            .signed(
+                identity,
+                "redeem",
+                &json!({"hello":hello,"grant":claim.grant,"proof":claim.proof}),
+            )
+            .await?;
+        let lease = redeemed
+            .get("lease")
+            .and_then(|v| v.as_str())
+            .ok_or(Error::Protocol)?;
+        super::decode::<32>(lease)?;
+        Ok(ConnectionLease {
+            token: Zeroizing::new(lease.to_owned()),
+            local_session: Zeroizing::new(identity.device().session.clone()),
+        })
+    }
+
+    pub async fn check_incoming_lease(
+        &self,
+        cloud: &CloudClient,
+        lease: &ConnectionLease,
+    ) -> Result<()> {
+        if !self.incoming_allowed() {
+            return Err(Error::Denied);
+        }
+        let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        if identity.device().session != *lease.local_session {
+            return Err(Error::Denied);
+        }
+        let checked = cloud
+            .signed(identity, "check", &json!({"lease":&*lease.token}))
+            .await?;
+        if checked.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.expires)
+        {
+            self.cancel();
+        }
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|i| now().map_or(true, |at| !i.public_status(at).logged_in))
+        {
+            self.identity = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{encode, hex};
+    use sha2::{Digest, Sha256};
+
+    fn fixture() -> (DesktopAccount, Device) {
+        let e = Enrollment::from_parts(
+            [8; 32],
+            "v".repeat(43),
+            "123456789".into(),
+            "test".into(),
+            false,
+        )
+        .unwrap();
+        let public_key = e.request().public_key.clone();
+        let device = Device {
+            id: hex(&Sha256::digest(public_key.as_bytes())),
+            public_key,
+            account_id: 1,
+            account_version: 1,
+            name: "test".into(),
+            remote_id: "123456789".into(),
+            account_name: "fixture@example.test".into(),
+            session: encode(&[8; 32]),
+            revision: 1,
+            expires: now().unwrap() + 2400,
+            incoming: false,
+        };
+        let pending = Pending {
+            id: "fixture".into(),
+            enrollment: e,
+            expires: Instant::now() + APPROVAL_BUDGET,
+            previous: None,
+        };
+        (
+            DesktopAccount {
+                pending: Some(pending),
+                identity: None,
+                incoming_blocked: false,
+            },
+            device,
+        )
+    }
+
+    #[test]
+    fn approval_is_one_time_and_ui_excludes_session_and_proof() {
+        let (mut account, device) = fixture();
+        let status = account.accept(device.clone()).unwrap();
+        assert!(status.logged_in && !status.incoming);
+        assert_eq!(status.account_name, "fixture@example.test");
+        let public = serde_json::to_value(status).unwrap();
+        for secret in ["session", "proof", "public_key", "verifier"] {
+            assert!(public.get(secret).is_none());
+        }
+        assert!(matches!(account.accept(device), Err(Error::Expired)));
+    }
+
+    #[test]
+    fn cancelled_expired_or_tampered_approvals_cannot_login() {
+        let (mut account, device) = fixture();
+        account.cancel();
+        assert!(matches!(account.accept(device), Err(Error::Expired)));
+        let (mut account, device) = fixture();
+        account.pending.as_mut().unwrap().expires = Instant::now();
+        assert!(matches!(account.accept(device), Err(Error::Expired)));
+        let (mut account, mut device) = fixture();
+        device.incoming = true;
+        assert!(matches!(account.accept(device), Err(Error::Denied)));
+        assert!(account.identity.is_none());
+    }
+
+    fn reapproval_fixture() -> (DesktopAccount, Device, Device) {
+        let (mut account, signed_in) = fixture();
+        account.accept(signed_in.clone()).unwrap();
+        let old = account.identity.as_ref().unwrap();
+        let request = old.reapprove_incoming().unwrap();
+        assert!(request.request().incoming);
+        assert_eq!(request.request().public_key, signed_in.public_key);
+        account.pending = Some(Pending {
+            id: "incoming-approval".into(),
+            enrollment: request,
+            expires: Instant::now() + APPROVAL_BUDGET,
+            previous: Some(signed_in.clone()),
+        });
+        let mut approved = signed_in.clone();
+        approved.session = encode(&[4; 32]);
+        approved.incoming = true;
+        (account, signed_in, approved)
+    }
+
+    #[test]
+    fn explicit_reapproval_enables_only_the_current_device_and_account() {
+        let (mut account, _, mut approved) = reapproval_fixture();
+        assert!(matches!(account.offer([2; 32]), Err(Error::Denied)));
+        approved.account_id += 1;
+        assert!(matches!(account.accept(approved), Err(Error::Denied)));
+        assert!(!account.incoming_allowed());
+        let (mut account, signed_in, mut approved) = reapproval_fixture();
+        approved.session = signed_in.session;
+        assert!(matches!(account.accept(approved), Err(Error::Denied)));
+        let (mut account, _, approved) = reapproval_fixture();
+        assert!(account.accept(approved).unwrap().incoming);
+        assert!(account.incoming_allowed());
+    }
+
+    #[test]
+    fn local_disable_stops_new_offers_and_cancels_pending_reapproval() {
+        let (mut account, _, approval) = reapproval_fixture();
+        account.block_incoming();
+        assert!(matches!(account.accept(approval), Err(Error::Expired)));
+        assert!(!account.status(now().unwrap()).unwrap().incoming);
+        let (mut account, _, approval) = reapproval_fixture();
+        account.accept(approval).unwrap();
+
+        assert!(account.offer([2; 32]).is_ok());
+        account.block_incoming();
+        assert!(matches!(account.offer([2; 32]), Err(Error::Denied)));
+        assert!(account.status(now().unwrap()).unwrap().logged_in);
+    }
+
+    #[test]
+    fn offer_does_not_validate_for_a_different_encrypted_connection() {
+        let (mut account, _, approval) = reapproval_fixture();
+        account.accept(approval).unwrap();
+        let hello = account.offer([2; 32]).unwrap();
+        assert!(hello.require_binding([2; 32], now().unwrap()).is_ok());
+        assert!(matches!(
+            hello.require_binding([3; 32], now().unwrap()),
+            Err(Error::Denied)
+        ));
+        assert!(hello.require_binding([2; 32], hello.expires).is_err());
+    }
+
+    #[test]
+    fn saved_account_is_host_bound_and_local_disable_is_not_restored() {
+        let (mut account, _, approved) = reapproval_fixture();
+        account.accept(approved).unwrap();
+        let sealed = account.seal(&[7; 64]).unwrap().unwrap();
+        let restored = DesktopAccount::restore(&sealed, &[7; 64]).unwrap();
+        assert!(restored.offer([3; 32]).is_ok());
+        assert!(DesktopAccount::restore(&sealed, &[8; 64]).is_err());
+        account.block_incoming();
+        assert!(account.seal(&[7; 64]).unwrap().is_none());
+        assert!(DesktopAccount::default().seal(&[7; 64]).unwrap().is_none());
+    }
+}

@@ -9,6 +9,7 @@ import 'package:flutter_hbb/models/user_model.dart';
 import 'package:get/get.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'poolai_desk_account.dart';
 
 import '../../common.dart';
 import '../../consts.dart';
@@ -1002,6 +1003,7 @@ Future<bool?> _openLoginDialog() async {
               userFocusNode: userFocusNode,
             ),
           thirdAuthWidget(),
+          if (isDesktop) const PoolAIDeskAccount(),
         ],
       ),
       onCancel: onDialogCancel,

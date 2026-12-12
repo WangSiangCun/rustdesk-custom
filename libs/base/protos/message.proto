@@ -86,6 +86,7 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  bytes poolai_interlink_claim = 20;
 }
 
 message Terminal {
@@ -333,6 +334,7 @@ message CursorPosition {
 message Hash {
   string salt = 1;
   string challenge = 2;
+  bytes poolai_interlink_hello = 3;
 }
 
 enum ClipboardFormat {

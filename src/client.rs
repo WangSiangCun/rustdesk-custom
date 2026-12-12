@@ -4846,10 +4846,15 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
-    let msg_out = lc
+    let mut msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let hash = lc.read().unwrap().hash.clone();
+        crate::poolai_desk_account::attach_claim(&mut msg_out, &hash, peer).await;
+    }
     let msg_out = trust.login(msg_out).await?;
     peer.send(&msg_out).await
 }

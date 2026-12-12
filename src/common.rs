@@ -2528,6 +2528,10 @@ pub fn load_custom_client() {
             .write()
             .unwrap()
             .insert("poolai-product-name".to_owned(), "PoolAIDesk".to_owned());
+        config::DEFAULT_DISPLAY_SETTINGS
+            .write()
+            .unwrap()
+            .insert(keys::OPTION_VIEW_STYLE.to_owned(), "adaptive".to_owned());
         config::OVERWRITE_SETTINGS.write().unwrap().extend(
             [
                 (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, "43.153.170.115:21116"),

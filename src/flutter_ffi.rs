@@ -2755,6 +2755,10 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let Some(command) = key.strip_prefix("poolai-desk:") {
+        return crate::poolai_desk_account::dispatch(command);
+    }
     if key == "is-printer-installed" {
         #[cfg(target_os = "windows")]
         {
