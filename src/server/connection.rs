@@ -340,6 +340,7 @@ enum ConnAuditPrimaryAuth {
     TemporaryPassword = 2,
     PermanentPassword = 3,
     SwitchSides = 4,
+    PoolaiAccount = 5,
 }
 
 impl ConnAuditPrimaryAuth {
@@ -386,6 +387,8 @@ pub struct Connection<'a> {
     stream: &'a mut Stream,
     server: super::ServerPtrWeak,
     hash: Hash,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    poolai_interlink: crate::poolai_desk_account::Incoming,
     read_jobs: Vec<fs::TransferJob>,
     timer: crate::RustDeskInterval,
     file_timer: crate::RustDeskInterval,
@@ -597,10 +600,16 @@ impl Connection<'_> {
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
         let salt = Config::get_effective_permanent_password_salt();
-        let hash = Hash {
+        let mut hash = Hash {
             salt,
             challenge: Config::get_auto_password(6),
             ..Default::default()
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let poolai_interlink = {
+            let incoming = crate::poolai_desk_account::Incoming::new(stream).await;
+            hash.poolai_interlink_hello = incoming.offer_bytes().into();
+            incoming
         };
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
         // holding tx_from_cm_holder to avoid cpu burning of rx_from_cm.recv when all sender closed
@@ -718,6 +727,8 @@ impl Connection<'_> {
             terminal_user_token: None,
             terminal_generic_service: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            poolai_interlink,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
         };
         let addr = hbb_common::try_into_v4(addr);
@@ -808,9 +819,21 @@ impl Connection<'_> {
                     conn.on_close("Timeout", true).await;
                     break;
                 }
+                _ = async {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    return conn.poolai_interlink.revoked().await;
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    std::future::pending::<()>().await
+                } => {
+                    conn.send_close_reason_no_retry("Account authorization revoked").await;
+                    conn.on_close("account authorization revoked", true).await;
+                    break;
+                }
                 Some(data) = rx_from_cm.recv() => {
                     match data {
                         ipc::Data::Authorize => {
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            conn.poolai_interlink.clear();
                             conn.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::Click);
                             conn.trusted_device = None;
                             conn.require_2fa.take();
@@ -1999,6 +2022,12 @@ impl Connection<'_> {
         if !self.check_trusted_device().await {
             return false;
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.poolai_interlink.revalidate().await.is_err() {
+            self.send_login_error_before_close("Account authorization revoked").await;
+            return false;
+        }
+        self.lr.poolai_interlink_claim.clear();
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
@@ -3184,6 +3213,18 @@ impl Connection<'_> {
             let allow_logon_screen_password =
                 crate::get_builtin_option(keys::OPTION_ALLOW_LOGON_SCREEN_PASSWORD) == "Y"
                     && is_logon();
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if !lr.poolai_interlink_claim.is_empty() {
+                if self.poolai_interlink.redeem(&lr).await.is_err() {
+                    self.send_login_error_before_close("Account authorization failed").await;
+                    return false;
+                }
+                self.set_conn_audit_primary_auth(ConnAuditPrimaryAuth::PoolaiAccount);
+                if !self.send_logon_response_and_keep_alive().await { return false; }
+                self.try_start_cm(lr.my_id, lr.my_name, self.authorized);
+                return true;
+            }
 
             if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)
                 || password::approve_mode() == ApproveMode::Both && !password::has_valid_password()
