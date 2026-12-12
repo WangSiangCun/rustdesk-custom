@@ -3095,7 +3095,7 @@ impl Connection<'_> {
             if !self.check_id_whitelist().await {
                 return false;
             }
-            match lr.union {
+            match lr.union.as_ref() {
                 Some(login_request::Union::FileTransfer(ft)) => {
                     if !Self::permission(
                         keys::OPTION_ENABLE_FILE_TRANSFER,
@@ -3106,7 +3106,7 @@ impl Connection<'_> {
                         sleep(1.).await;
                         return false;
                     }
-                    self.file_transfer = Some((ft.dir, ft.show_hidden));
+                    self.file_transfer = Some((ft.dir.clone(), ft.show_hidden));
                 }
                 Some(login_request::Union::ViewCamera(_vc)) => {
                     if !Self::permission(keys::OPTION_ENABLE_CAMERA, &self.control_permissions) {
@@ -3136,14 +3136,15 @@ impl Connection<'_> {
                         self.terminal_persistent =
                             o.terminal_persistent.enum_value() == Ok(BoolOption::Yes);
                     }
-                    self.terminal_service_id = terminal.service_id;
+                    self.terminal_service_id = terminal.service_id.clone();
                 }
-                Some(login_request::Union::PortForward(mut pf)) => {
+                Some(login_request::Union::PortForward(pf)) => {
                     if !Self::permission(keys::OPTION_ENABLE_TUNNEL, &self.control_permissions) {
                         self.send_login_error("No permission of IP tunneling").await;
                         sleep(1.).await;
                         return false;
                     }
+                    let mut pf = pf.clone();
                     let (addr, _is_rdp) = Self::normalize_port_forward_target(&mut pf);
                     self.port_forward_address = addr;
                 }
