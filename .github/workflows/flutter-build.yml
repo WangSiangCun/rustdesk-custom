@@ -3,6 +3,9 @@ name: Build the flutter version of the RustDesk
 on:
   workflow_call:
     inputs:
+      poolai-ios:
+        type: boolean
+        default: false
       poolai-mobile:
         type: boolean
         default: false
@@ -899,7 +902,7 @@ jobs:
             ./SignOutput/rustdesk-*.exe
 
   build-rustdesk-ios:
-    if: ${{ !inputs.poolai-candidate && (inputs.upload-artifact) }}
+    if: ${{ (!inputs.poolai-candidate || inputs.poolai-ios) && inputs.upload-artifact }}
     name: build rustdesk ios ipa
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
@@ -930,6 +933,10 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+
+      - name: Configure PoolAIDesk iOS identity
+        if: inputs.poolai-ios
+        run: python3 .github/scripts/poolai-ios.py --prepare
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -971,7 +978,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: ${{ env.RUST_VERSION }}
+          toolchain: ${{ inputs.poolai-ios && env.MAC_RUST_VERSION || env.RUST_VERSION }}
           targets: ${{ matrix.job.target }}
           components: "rustfmt"
 
@@ -987,6 +994,7 @@ jobs:
           cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
           
       - name: Upload liblibrustdesk.a Artifacts
+        if: ${{ !inputs.poolai-ios }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: liblibrustdesk.a
@@ -1020,6 +1028,24 @@ jobs:
       #     files: |
       #       flutter/build/ios/ipa/*.ipa
 
+
+      - name: Verify and archive unsigned PoolAIDesk iOS candidate
+        if: inputs.poolai-ios
+        run: |
+          set -euo pipefail
+          cd flutter/build/ios/archive
+          test -d Runner.xcarchive/Products/Applications/Runner.app
+          python3 "$GITHUB_WORKSPACE/.github/scripts/poolai-ios.py" --verify Runner.xcarchive/Products/Applications/Runner.app
+          ditto -c -k --keepParent Runner.xcarchive PoolAIDesk-ios-unsigned.xcarchive.zip
+
+      - name: Upload unsigned archive for Apple signing
+        if: inputs.poolai-ios
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: PoolAIDesk-ios-unsigned-candidate
+          path: flutter/build/ios/archive/PoolAIDesk-ios-unsigned.xcarchive.zip
+          if-no-files-found: error
+          compression-level: 0
 
   build-for-macOS:
     if: ${{ !inputs.poolai-mobile }}
@@ -1563,7 +1589,7 @@ jobs:
           files: rustdesk-${{ env.VERSION }}-unsigned.tar.gz
 
   build-rustdesk-android:
-    if: ${{ !inputs.poolai-candidate || inputs.poolai-mobile }}
+    if: ${{ !inputs.poolai-candidate || (inputs.poolai-mobile && !inputs.poolai-ios) }}
     needs: [generate-bridge]
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
@@ -1891,7 +1917,7 @@ jobs:
   build-rustdesk-android-universal:
     needs: [build-rustdesk-android]
     name: build rustdesk android universal apk
-    if: ${{ (!inputs.poolai-candidate || inputs.poolai-mobile) && inputs.upload-artifact }}
+    if: ${{ (!inputs.poolai-candidate || (inputs.poolai-mobile && !inputs.poolai-ios)) && inputs.upload-artifact }}
     runs-on: ubuntu-24.04
     env:
       reltype: release
