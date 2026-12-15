@@ -2516,9 +2516,9 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "android"))]
     if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         {
             *config::APP_NAME.write().unwrap() = "PoolAIDesk".to_owned();
         }
