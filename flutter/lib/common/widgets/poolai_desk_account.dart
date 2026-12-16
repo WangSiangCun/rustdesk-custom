@@ -43,11 +43,24 @@ ThemeData deskTheme(ThemeData base) => base.copyWith(
 const _updateKey = 'poolai-auto-update';
 String? _update, _build;
 bool _auto = true, _checking = false, _checkFailed = false;
+bool _opening = false;
 File? _ready;
 DeskPackage? _package;
 http.Client? _downloader;
+Future<void> _loadInstalledVersion() async {
+  try {
+    final version = await bind.mainGetVersion();
+    if (version.isNotEmpty && _build == null) {
+      _build = version;
+      _changes.value++;
+    }
+  } catch (_) {
+    // Manual check can still obtain the version from the native build metadata.
+  }
+}
+
 Future<void> _check({bool manual = false}) async {
-  if (_checking || (!manual && !_auto)) return;
+  if (_checking || _opening || (!manual && !_auto)) return;
   _checking = true;
   _changes.value++;
   final client = http.Client();
@@ -78,7 +91,11 @@ Future<void> _toggleUpdate(bool value) async {
   try {
     await bind.mainSetLocalOption(key: _updateKey, value: value ? 'Y' : 'N');
     _auto = value;
-    if (!value) _downloader?.close();
+    if (!value) {
+      _checkFailed = false;
+      _downloader?.close();
+      if (_build == null) unawaited(_loadInstalledVersion());
+    }
     _changes.value++;
     if (value) await _check();
   } catch (_) {
@@ -88,21 +105,37 @@ Future<void> _toggleUpdate(bool value) async {
 }
 
 Future<void> _showUpdate() async {
+  if (_checking || _opening) return;
   final file = _ready;
+  final package = _package;
+  _opening = true;
+  _changes.value++;
   try {
-    if (file == null || _package == null || !await _package!.matches(file))
-      throw const FormatException();
-    if (Platform.isAndroid) {
-      if (await const MethodChannel('mChannel')
-              .invokeMethod<bool>('poolai_update', _package!.name) !=
-          true) throw const FormatException();
-    } else if (!await launchUrl(file.parent.uri,
-        mode: LaunchMode.externalApplication)) {
+    if (file == null || package == null || !await package.matches(file)) {
+      _ready = null;
       throw const FormatException();
     }
+    if (Platform.isAndroid) {
+      if (await const MethodChannel('mChannel')
+              .invokeMethod<bool>('poolai_update', package.name) !=
+          true) {
+        throw const FormatException();
+      }
+    } else if (Platform.isWindows) {
+      // A normal portable launch would open a second desktop instead of setup.
+      await Process.start(file.absolute.path, const ['--install'],
+          mode: ProcessStartMode.detached);
+    } else if (Platform.isMacOS) {
+      if (!await launchUrl(file.absolute.uri,
+          mode: LaunchMode.externalApplication)) throw const FormatException();
+    } else {
+      throw const FormatException();
+    }
+    _checkFailed = false;
   } catch (_) {
-    _ready = null;
     _checkFailed = true;
+  } finally {
+    _opening = false;
     _changes.value++;
   }
 }
@@ -145,7 +178,11 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         _session.run('current');
-        _check();
+        if (_auto) {
+          _check();
+        } else {
+          _loadInstalledVersion();
+        }
       }
     });
   }
@@ -384,20 +421,22 @@ class PoolAIDeskAccount extends StatelessWidget {
                               value: _auto,
                               onChanged: _toggleUpdate),
                           TextButton(
-                              onPressed: _checking
+                              onPressed: _checking || _opening
                                   ? null
                                   : _ready != null
                                       ? _showUpdate
                                       : () => _check(manual: true),
-                              child: Text(_checking
-                                  ? (_update == null
-                                      ? '正在检查更新…'
-                                      : '正在核验并下载 $_update…')
-                                  : _ready != null
-                                      ? '$_update 已就绪 · ${Platform.isAndroid ? "安装更新" : "打开安装包目录"}'
-                                      : _checkFailed
-                                          ? '更新检查或下载失败，重试'
-                                          : 'v${_build ?? "—"} · 检查更新')),
+                              child: Text(_opening
+                                  ? '正在打开安装包…'
+                                  : _checking
+                                      ? (_update == null
+                                          ? '正在检查更新…'
+                                          : '正在核验并下载 $_update…')
+                                      : _ready != null
+                                          ? '$_update 已就绪 · ${_checkFailed ? "打开失败，重试" : "打开安装包"}'
+                                          : _checkFailed
+                                              ? '${_build == null ? '' : 'v$_build · '}更新失败，重试'
+                                              : 'v${_build ?? "—"} · 检查更新')),
                           if (_update != null && _ready == null && !_checking)
                             TextButton(
                                 onPressed: () => launchUrl(
