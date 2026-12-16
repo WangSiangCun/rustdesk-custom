@@ -14,14 +14,72 @@ Future<http.StreamedResponse> _request(http.Client client, Uri uri) async {
   return r;
 }
 
-Future<Map> deskJson(http.Client client, Uri uri) async {
+Future<dynamic> deskJson(http.Client client, Uri uri) async {
   final bytes = <int>[];
   final r = await _request(client, uri);
   await for (final block in r.stream.timeout(_timeout)) {
     if (bytes.length + block.length > 1048576) throw const FormatException();
     bytes.addAll(block);
   }
-  return jsonDecode(utf8.decode(bytes)) as Map;
+  return jsonDecode(utf8.decode(bytes));
+}
+
+const _releases = '/repos/WangSiangCun/rustdesk-custom/releases';
+
+// Read only canonical product tags and filenames from the project's public releases.
+// The independently fetched per-tag metadata is still checked before a download.
+Future<Map> discoverDeskUpdates(http.Client client) async {
+  try {
+    final data = await deskJson(
+        client, Uri.https('poolai.online', '/releases/index.json'));
+    if (data is Map && data['schema_version'] == 1 && data['releases'] is List)
+      return data;
+    throw const FormatException();
+  } on Exception {
+    final entries = await deskJson(
+            client, Uri.https('api.github.com', _releases, {'per_page': '12'}))
+        as List;
+    final releases = <Map>[];
+    for (final entry in entries) {
+      if (entry['draft'] != false || entry['prerelease'] is! bool) continue;
+      final tag = entry['tag_name'] as String;
+      final match =
+          RegExp(r'^poolai-v(\d{1,8}\.\d{1,8}\.\d{1,8})(-preview\.\d+)?$')
+              .firstMatch(tag);
+      if (match == null || (match[2] != null) != entry['prerelease']) continue;
+      final version = match[1]!;
+      final artifacts = <Map>[];
+      for (final a in entry['assets'] as List) {
+        final name = a['name'];
+        final target = <String, List<String>>{
+          'PoolAIDesk-$version-windows-x86_64.exe': ['windows', 'x86_64'],
+          'PoolAIDesk-$version-macos-aarch64.dmg': ['macos', 'aarch64'],
+          'PoolAIDesk-$version-universal.apk': ['android', 'universal'],
+        }[name];
+        if (target == null ||
+            a['state'] != 'uploaded' ||
+            a['digest'] is! String ||
+            !RegExp(r'^sha256:[0-9a-f]{64}$').hasMatch(a['digest'])) continue;
+        artifacts.add({
+          'file_name': name,
+          'platform': target[0],
+          'arch': target[1],
+          'size': a['size'],
+          'sha256': a['digest'].substring(7),
+          'url': '/downloads/$tag/$name'
+        });
+      }
+      if (artifacts.isNotEmpty)
+        releases.add({
+          'version': version,
+          'channel': entry['prerelease'] ? 'preview' : 'stable',
+          'id': tag,
+          'artifacts': artifacts
+        });
+    }
+    if (releases.isEmpty) throw const FormatException();
+    return {'schema_version': 1, 'releases': releases};
+  }
 }
 
 class DeskPackage {
@@ -76,6 +134,29 @@ class DeskPackage {
     throw const FormatException();
   }
 
+  Future<http.StreamedResponse> _download(http.Client client) async {
+    try {
+      return await _request(
+          client, Uri.https('poolai.online', '/downloads/$tag/$name'));
+    } on Exception {
+      final url = Uri.https('github.com',
+          '/WangSiangCun/rustdesk-custom/releases/download/$tag/$name');
+      final redirect = await client
+          .send(http.Request('GET', url)..followRedirects = false)
+          .timeout(_timeout);
+      if (redirect.statusCode == 200) return redirect;
+      if (redirect.statusCode != 302) throw const FormatException();
+      final target = Uri.parse(redirect.headers['location'] ?? '');
+      if (target.scheme != 'https' ||
+          target.host != 'release-assets.githubusercontent.com' ||
+          target.port != 443 ||
+          target.userInfo.isNotEmpty ||
+          target.hasFragment) throw const FormatException();
+      await redirect.stream.drain<void>().timeout(_timeout);
+      return _request(client, target);
+    }
+  }
+
   Future<bool> matches(File file) async =>
       await FileSystemEntity.type(file.path, followLinks: false) ==
           FileSystemEntityType.file &&
@@ -103,8 +184,7 @@ class DeskPackage {
     final tmp = await dir.createTemp('staging-');
     final part = File('${tmp.path}/download.part');
     try {
-      final r = await _request(
-          client, Uri.https('poolai.online', '/downloads/$tag/$name'));
+      final r = await _download(client);
       if (r.contentLength != null && r.contentLength != size)
         throw const FormatException();
       var count = 0;

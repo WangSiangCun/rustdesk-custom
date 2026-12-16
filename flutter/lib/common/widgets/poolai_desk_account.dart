@@ -55,8 +55,7 @@ Future<void> _check({bool manual = false}) async {
   try {
     final build = await _native('build');
     _build = build['version'];
-    final catalog = await deskJson(
-        client, Uri.https('poolai.online', '/releases/index.json'));
+    final catalog = await discoverDeskUpdates(client);
     _update = newestDeskVersion(build, catalog);
     _ready = null;
     _package = DeskPackage.select(build, catalog);

@@ -61,6 +61,51 @@ Future<void> main() async {
     return http.Response.bytes(content, 200);
   });
   try {
+    final feed = {
+      'tag_name': tag,
+      'draft': false,
+      'prerelease': true,
+      'assets': [
+        {'name': name, 'size': 3, 'state': 'uploaded', 'digest': 'sha256:$hash'}
+      ]
+    };
+    var badRedirect = true;
+    final backup = MockClient((req) async {
+      switch (req.url.host) {
+        case 'poolai.online':
+          throw const SocketException('offline');
+        case 'api.github.com':
+          return http.Response(
+              jsonEncode(req.url.path.endsWith('/releases') ? [feed] : feed),
+              200);
+        case 'github.com':
+          return http.Response('', 302, headers: {
+            'location': badRedirect
+                ? 'https://example.org/not-a-package'
+                : 'https://release-assets.githubusercontent.com/release'
+          });
+        case 'release-assets.githubusercontent.com':
+          return http.Response.bytes([1, 2, 3], 200);
+        default:
+          throw StateError('untrusted redirect');
+      }
+    });
+    final backupCatalog = await discoverDeskUpdates(backup);
+    final fallback = DeskPackage.select(build, backupCatalog)!;
+    assert(DeskPackage.select({...build, 'channel': 'stable'}, backupCatalog) ==
+        null);
+    final backupDir = Directory('${dir.path}/offline');
+    try {
+      await fallback.stage(backup, backupDir);
+      throw StateError('unexpected redirect');
+    } on FormatException {
+      badRedirect = false;
+    }
+    final staged = await fallback.stage(backup, backupDir);
+    assert(await fallback.matches(staged));
+    backup.close();
+    print(
+        'PASS offline catalog, exact release tag, trusted redirect and digest');
     final pkg = DeskPackage.select(build, catalog)!;
     assert(
         DeskPackage.select({...build, 'channel': 'stable'}, catalog) == null);
