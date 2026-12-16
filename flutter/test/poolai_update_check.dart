@@ -47,6 +47,7 @@ Future<void> main() async {
             'tag_name': tag,
             'assets': [
               {
+                'id': 735,
                 'name': name,
                 'size': 3,
                 'state': 'uploaded',
@@ -66,7 +67,13 @@ Future<void> main() async {
       'draft': false,
       'prerelease': true,
       'assets': [
-        {'name': name, 'size': 3, 'state': 'uploaded', 'digest': 'sha256:$hash'}
+        {
+          'id': 735,
+          'name': name,
+          'size': 3,
+          'state': 'uploaded',
+          'digest': 'sha256:$hash'
+        }
       ]
     };
     var badRedirect = true;
@@ -75,15 +82,18 @@ Future<void> main() async {
         case 'poolai.online':
           throw const SocketException('offline');
         case 'api.github.com':
+          if (req.url.path.endsWith('/releases/assets/735')) {
+            assert(req.headers['Accept'] == 'application/octet-stream');
+            assert(!req.followRedirects);
+            return http.Response('', 302, headers: {
+              'location': badRedirect
+                  ? 'https://example.org/not-a-package'
+                  : 'https://release-assets.githubusercontent.com/release'
+            });
+          }
           return http.Response(
               jsonEncode(req.url.path.endsWith('/releases') ? [feed] : feed),
               200);
-        case 'github.com':
-          return http.Response('', 302, headers: {
-            'location': badRedirect
-                ? 'https://example.org/not-a-package'
-                : 'https://release-assets.githubusercontent.com/release'
-          });
         case 'release-assets.githubusercontent.com':
           return http.Response.bytes([1, 2, 3], 200);
         default:

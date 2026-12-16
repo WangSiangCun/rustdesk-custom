@@ -134,16 +134,18 @@ class DeskPackage {
     throw const FormatException();
   }
 
-  Future<http.StreamedResponse> _download(http.Client client) async {
+  Future<http.StreamedResponse> _download(
+      http.Client client, Object? assetId) async {
     try {
       return await _request(
           client, Uri.https('poolai.online', '/downloads/$tag/$name'));
     } on Exception {
-      final url = Uri.https('github.com',
-          '/WangSiangCun/rustdesk-custom/releases/download/$tag/$name');
-      final redirect = await client
-          .send(http.Request('GET', url)..followRedirects = false)
-          .timeout(_timeout);
+      if (assetId is! int || assetId <= 0) throw const FormatException();
+      final url = Uri.https('api.github.com', '$_releases/assets/$assetId');
+      final request = http.Request('GET', url)..followRedirects = false;
+      request.headers['Accept'] = 'application/octet-stream';
+      request.headers['User-Agent'] = 'PoolAIDesk-Updater';
+      final redirect = await client.send(request).timeout(_timeout);
       if (redirect.statusCode == 200) return redirect;
       if (redirect.statusCode != 302) throw const FormatException();
       final target = Uri.parse(redirect.headers['location'] ?? '');
@@ -184,7 +186,7 @@ class DeskPackage {
     final tmp = await dir.createTemp('staging-');
     final part = File('${tmp.path}/download.part');
     try {
-      final r = await _download(client);
+      final r = await _download(client, asset['id']);
       if (r.contentLength != null && r.contentLength != size)
         throw const FormatException();
       var count = 0;
