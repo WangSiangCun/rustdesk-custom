@@ -1,6 +1,8 @@
 // main window right pane
 
 import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
+import 'package:flutter_hbb/common/widgets/poolai_workspace.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart' show RecentPeersView, FavoritePeersView;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -225,7 +227,7 @@ class _ConnectionPageState extends State<ConnectionPage>
     if (_idController.text.isEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         final lastRemoteId = await bind.mainGetLastRemoteId();
-        if (lastRemoteId != _idController.id) {
+        if (mounted && _idController.text.isEmpty && lastRemoteId != _idController.id) {
           setState(() {
             _idController.id = lastRemoteId;
           });
@@ -239,6 +241,7 @@ class _ConnectionPageState extends State<ConnectionPage>
 
   @override
   void dispose() {
+    _showRemoteId.dispose();
     _idController.dispose();
     windowManager.removeListener(this);
     _allPeersLoader.clear();
@@ -302,15 +305,33 @@ class _ConnectionPageState extends State<ConnectionPage>
     }
   }
 
+  final _showRemoteId = ValueNotifier(false);
+
   @override
   Widget build(BuildContext context) {
     final isOutgoingOnly = bind.isOutgoingOnly();
+    if (isPoolDesk) {
+      return Column(children: [
+        Expanded(child: DeskWorkspace(
+          account: const DeskAccountButton(),
+          directory: DeskDirectory(onConnect: (id) => connect(context, id)),
+          recent: RecentPeersView(),
+          favorites: FavoritePeersView(),
+          showRemoteId: _showRemoteId,
+          remoteBuilder: _buildRemoteIDTextField,
+          onTab: (index) {
+            if (index > 0) gFFI.peerTabModel.setCurrentTab(index - 1);
+          },
+        )),
+        if (!isOutgoingOnly) const Divider(height: 1),
+        if (!isOutgoingOnly) const OnlineStatusWidget(),
+      ]);
+    }
     return Column(
       children: [
         Expanded(
             child: Column(
           children: [
-            if (isPoolDesk) const Align(alignment: Alignment.centerRight, child: DeskAccountButton()),
             Row(
               children: [
                 Flexible(child: _buildRemoteIDTextField(context)),
@@ -335,6 +356,7 @@ class _ConnectionPageState extends State<ConnectionPage>
       bool isTerminal = false,
       bool isTcpTunneling = false}) {
     var id = _idController.id;
+    if (id.isNotEmpty) _showRemoteId.value = false;
     connect(context, id,
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
@@ -452,6 +474,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                     updateTextAndPreserveSelection(
                         fieldTextEditingController, _idController.text);
                     return Obx(() => TextField(
+                          autofocus: isPoolDesk,
                           autocorrect: false,
                           enableSuggestions: false,
                           keyboardType: TextInputType.visiblePassword,

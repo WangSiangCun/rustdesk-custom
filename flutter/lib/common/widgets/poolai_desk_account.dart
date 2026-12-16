@@ -12,14 +12,15 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import '../../common.dart' show globalKey, isDesktop, isWeb;
 import 'poolai_session.dart';
+import 'poolai_workspace.dart';
 
 bool get isPoolDesk =>
     !isWeb &&
     bind.mainGetBuildinOption(key: 'poolai-product-name') == 'PoolAIDesk';
-const _mint = Color(0xff72efae),
-    _violet = Color(0xff8b5cf6),
-    _bg = Color(0xff12141a),
-    _panel = Color(0xff1e1b2e);
+const _mint = Color(0xff5eead4),
+    _violet = Color(0xff0f766e),
+    _bg = Color(0xff0b1220),
+    _panel = Color(0xff111827);
 final _changes = ValueNotifier<int>(0);
 Future<Map<String, dynamic>> _native(String cmd) async =>
     jsonDecode(await bind.mainGetCommon(key: 'poolai-desk:$cmd'))
@@ -37,9 +38,9 @@ ThemeData deskTheme(ThemeData base) => base.copyWith(
     dividerColor: const Color(0xff394150),
     appBarTheme: base.appBarTheme.copyWith(backgroundColor: _panel),
     colorScheme: base.colorScheme.copyWith(
-        primary: const Color(0xffc4a7ff), surface: _panel, secondary: _mint),
+        primary: const Color(0xff5eead4), surface: _panel, secondary: _mint),
     inputDecorationTheme:
-        base.inputDecorationTheme.copyWith(fillColor: const Color(0xff20242c)));
+        base.inputDecorationTheme.copyWith(fillColor: const Color(0xff1f2937)));
 const _updateKey = 'poolai-auto-update';
 String? _update, _build;
 bool _auto = true, _checking = false, _checkFailed = false;
@@ -157,6 +158,26 @@ class _DeskGrid extends CustomPainter {
   bool shouldRepaint(_DeskGrid oldDelegate) => false;
 }
 
+DeskAccess? _missingAccess() {
+  if (!bind.isOutgoingOnly()) {
+    if (!bind.mainIsCanScreenRecording(prompt: false)) return DeskAccess.screen;
+    if (!bind.mainIsProcessTrusted(prompt: false)) return DeskAccess.accessibility;
+  }
+  if (!bind.mainIsCanInputMonitoring(prompt: false)) return DeskAccess.input;
+  return null;
+}
+
+Future<void> _requestAccess(DeskAccess access) async {
+  final granted = switch (access) {
+    DeskAccess.screen => bind.mainIsCanScreenRecording(prompt: true),
+    DeskAccess.accessibility => bind.mainIsProcessTrusted(prompt: true),
+    DeskAccess.input => bind.mainIsCanInputMonitoring(prompt: true),
+  };
+  if (granted || _missingAccess() != access || access != DeskAccess.screen) return;
+  await launchUrl(Uri.parse(
+      'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));
+}
+
 class DeskGate extends StatefulWidget {
   final Widget child;
   const DeskGate({super.key, required this.child});
@@ -218,7 +239,9 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
   Widget build(BuildContext context) => ValueListenableBuilder<int>(
       valueListenable: _changes,
       builder: (context, _, __) => _session.account != null
-          ? widget.child
+          ? isDesktop && !isWeb && Platform.isMacOS
+              ? DeskAccessGate(check: _missingAccess, request: _requestAccess, child: widget.child)
+              : widget.child
           : Scaffold(
               backgroundColor: _bg,
               body: SafeArea(
@@ -256,6 +279,22 @@ Future<bool?> deskDialog() async {
           child: const SingleChildScrollView(
               child: PoolAIDeskAccount(close: true))));
   return false; // This dialog never provisions an upstream RustDesk token.
+}
+
+class DeskDirectory extends StatelessWidget {
+  final ValueChanged<String> onConnect;
+  const DeskDirectory({super.key, required this.onConnect});
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+      valueListenable: _changes,
+      builder: (context, _, __) => DeskDevices(
+          devices: _session.devices,
+          busy: _session.busy,
+          truncated: _session.truncated,
+          error: _session.error,
+          refresh: () => _session.run('current'),
+          onConnect: onConnect));
 }
 
 class DeskAccountButton extends StatelessWidget {
@@ -296,7 +335,7 @@ class PoolAIDeskAccount extends StatelessWidget {
                 padding: const EdgeInsets.all(22),
                 decoration: BoxDecoration(
                     color: _panel,
-                    border: Border.all(color: const Color(0xff494060)),
+                    border: Border.all(color: const Color(0xff334155)),
                     borderRadius: BorderRadius.circular(14)),
                 child: DefaultTextStyle(
                     style: const TextStyle(
