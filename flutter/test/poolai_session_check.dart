@@ -88,6 +88,21 @@ Future<void> main() async {
   assert(newestDeskVersion(build, catalog) == null);
   assert(
       newestDeskVersion({...build, 'channel': 'preview'}, catalog) == '1.6.0');
+  final history = {
+    'schema_version': 1,
+    'releases': [
+      release('1.5.5-preview.macos.20261216', 'macos', 'aarch64', 'preview'),
+      release('broken', 'macos', 'aarch64', 'preview'),
+      release('1.5.7-preview.75', 'macos', 'aarch64', 'preview'),
+      release('1.5.8-preview.76', 'macos', 'aarch64'),
+    ]
+  };
+  assert(
+      newestDeskVersion({...build, 'channel': 'preview'}, history) == '1.5.7');
+  assert(newestDeskVersion(build, history) == null);
+  assert(newestDeskVersion(
+          {...build, 'channel': 'preview', 'version': '1.5.7'}, history) ==
+      null);
   candidates.addAll([
     release('1.5.10', 'macos', 'aarch64'),
     release('1.5.9', 'macos', 'aarch64'),

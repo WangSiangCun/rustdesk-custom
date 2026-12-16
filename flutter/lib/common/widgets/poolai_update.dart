@@ -106,7 +106,8 @@ class DeskPackage {
       if (build['channel'] == 'preview') 'preview'
     ]) {
       for (final r in catalog['releases'] as List) {
-        if (r['version'] != version || r['channel'] != channel) continue;
+        if (deskReleaseVersion(r) != version || r['channel'] != channel)
+          continue;
         final tag = r['id'] as String;
         if (!RegExp(r'^[A-Za-z0-9._-]{1,96}$').hasMatch(tag) ||
             !tag.startsWith('poolai-v$version') ||

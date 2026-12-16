@@ -161,6 +161,19 @@ class DeskSession {
   }
 }
 
+// The website keeps the preview suffix in version, GitHub uses it only in
+// the tag. Compare numeric versions but retain the original tag for downloads.
+String? deskReleaseVersion(Map release) {
+  final raw = release['version'];
+  if (raw is! String) return null;
+  final match = RegExp(
+    r'^(\d{1,8}\.\d{1,8}\.\d{1,8})(-preview\.(?:[a-z]+\.)?\d{1,16})?$',
+  ).firstMatch(raw);
+  if (match == null) return null;
+  if (match[2] != null && release['channel'] != 'preview') return null;
+  return match[1];
+}
+
 // A catalog is a discovery source, never an instruction to execute a binary.
 String? newestDeskVersion(Map build, Map catalog) {
   if (catalog['schema_version'] != 1) throw const FormatException();
@@ -183,11 +196,13 @@ String? newestDeskVersion(Map build, Map catalog) {
             (a['platform'] == 'ios' && a['distribution'] == 'app-store')))) {
       continue;
     }
-    final next = parse(r['version']);
+    final version = deskReleaseVersion(r);
+    if (version == null) continue;
+    final next = parse(version);
     for (var i = 0; i < 3; i++) {
       if (next[i] == parts[i]) continue;
       if (next[i] > parts[i]) {
-        best = r['version'];
+        best = version;
         parts = next;
       }
       break;
