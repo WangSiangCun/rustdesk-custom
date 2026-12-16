@@ -89,7 +89,7 @@ pub fn dispatch(command: &str) -> String {
         "poll" => PublicRequest::Poll,
         "current" => PublicRequest::Current,
         "devices" => PublicRequest::Devices,
-        "build" => return json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH}).to_string(),
+        "build" => return json!({"version":env!("CARGO_PKG_VERSION"),"channel":option_env!("POOLAI_DESK_CHANNEL").unwrap_or("preview"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH}).to_string(),
         "logout" => PublicRequest::Logout,
         "cancel" => PublicRequest::Cancel,
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]

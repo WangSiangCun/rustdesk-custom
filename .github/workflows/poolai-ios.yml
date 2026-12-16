@@ -1,7 +1,7 @@
 name: PoolAIDesk iOS candidate
 on:
   push:
-    branches: [poolai/ios-candidate, poolai/1.5.6]
+    branches: [poolai/ios-candidate, poolai/1.5.6, poolai/1.5.7]
 jobs:
   build:
     permissions:

@@ -2,7 +2,7 @@ name: PoolAIDesk Android candidate
 
 on:
   push:
-    branches: [poolai/mobile-candidate, poolai/1.5.6]
+    branches: [poolai/mobile-candidate, poolai/1.5.6, poolai/1.5.7]
 
 jobs:
   build:

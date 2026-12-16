@@ -1,4 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:flutter/services.dart' show MethodChannel;
+import 'package:path_provider/path_provider.dart';
+import 'poolai_update.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -36,33 +40,70 @@ ThemeData deskTheme(ThemeData base) => base.copyWith(
         primary: const Color(0xffc4a7ff), surface: _panel, secondary: _mint),
     inputDecorationTheme:
         base.inputDecorationTheme.copyWith(fillColor: const Color(0xff20242c)));
+const _updateKey = 'poolai-auto-update';
 String? _update, _build;
-bool _checking = false, _checkFailed = false;
-Future<void> _check() async {
-  if (_checking) return;
+bool _auto = true, _checking = false, _checkFailed = false;
+File? _ready;
+DeskPackage? _package;
+http.Client? _downloader;
+Future<void> _check({bool manual = false}) async {
+  if (_checking || (!manual && !_auto)) return;
   _checking = true;
   _changes.value++;
   final client = http.Client();
+  _downloader = client;
   try {
     final build = await _native('build');
     _build = build['version'];
-    final req =
-        http.Request('GET', Uri.https('poolai.online', '/releases/index.json'))
-          ..followRedirects = false;
-    final res = await client.send(req).timeout(const Duration(seconds: 8));
-    if (res.statusCode != 200) throw const FormatException();
-    final bytes = <int>[];
-    await for (final chunk in res.stream.timeout(const Duration(seconds: 8))) {
-      if (bytes.length + chunk.length > 1048576) throw const FormatException();
-      bytes.addAll(chunk);
+    final catalog = await deskJson(
+        client, Uri.https('poolai.online', '/releases/index.json'));
+    _update = newestDeskVersion(build, catalog);
+    _ready = null;
+    _package = DeskPackage.select(build, catalog);
+    if (_package != null && (_auto || manual)) {
+      _changes.value++;
+      _ready = await _package!.stage(client, await getTemporaryDirectory());
     }
-    _update = newestDeskVersion(build, jsonDecode(utf8.decode(bytes)) as Map);
     _checkFailed = false;
   } catch (_) {
-    _checkFailed = true;
+    _checkFailed = manual || _auto;
   } finally {
     client.close();
+    _downloader = null;
     _checking = false;
+    _changes.value++;
+  }
+}
+
+Future<void> _toggleUpdate(bool value) async {
+  try {
+    await bind.mainSetLocalOption(key: _updateKey, value: value ? 'Y' : 'N');
+    _auto = value;
+    if (!value) _downloader?.close();
+    _changes.value++;
+    if (value) await _check();
+  } catch (_) {
+    _checkFailed = true;
+    _changes.value++;
+  }
+}
+
+Future<void> _showUpdate() async {
+  final file = _ready;
+  try {
+    if (file == null || _package == null || !await _package!.matches(file))
+      throw const FormatException();
+    if (Platform.isAndroid) {
+      if (await const MethodChannel('mChannel')
+              .invokeMethod<bool>('poolai_update', _package!.name) !=
+          true) throw const FormatException();
+    } else if (!await launchUrl(file.parent.uri,
+        mode: LaunchMode.externalApplication)) {
+      throw const FormatException();
+    }
+  } catch (_) {
+    _ready = null;
+    _checkFailed = true;
     _changes.value++;
   }
 }
@@ -100,6 +141,7 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _changes.addListener(_onChange);
     _refresh = Timer.periodic(const Duration(minutes: 2), (_) => _sync());
+    _auto = bind.mainGetLocalOption(key: _updateKey) != 'N';
     _updates = Timer.periodic(const Duration(hours: 6), (_) => _check());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -117,7 +159,9 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
   }
 
   void _sync() {
-    if (_session.account != null) _session.run('current');
+    if (!_session.expireIfDue() &&
+        (_session.account != null || !_session.initialized))
+      _session.run('current');
   }
 
   @override
@@ -316,20 +360,51 @@ class PoolAIDeskAccount extends StatelessWidget {
                                     s.run(s.initialized ? 'begin' : 'current'),
                                 child: Text(
                                     s.initialized ? '使用中转站账号登录' : '重新验证账号')),
+                          if (!signed && !s.busy && s.initialized)
+                            TextButton(
+                                onPressed: () async {
+                                  try {
+                                    if (await launchUrl(
+                                        Uri.https('poolai.chat', '/register'),
+                                        mode: LaunchMode.externalApplication))
+                                      return;
+                                  } catch (_) {}
+                                  if (context.mounted)
+                                    ScaffoldMessenger.maybeOf(context)
+                                        ?.showSnackBar(const SnackBar(
+                                            content: Text(
+                                                '请在浏览器中访问 poolai.chat/register')));
+                                },
+                                child: const Text('注册中转站账号')),
+                          SwitchListTile.adaptive(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('自动更新'),
+                              subtitle: Text(Platform.isIOS
+                                  ? '自动检查 App Store 版本'
+                                  : '自动检查并下载，安装前由你确认'),
+                              value: _auto,
+                              onChanged: _toggleUpdate),
                           TextButton(
                               onPressed: _checking
                                   ? null
-                                  : () => _update == null
-                                      ? _check()
-                                      : launchUrl(
-                                          Uri.https(
-                                              'poolai.online', '/releases/'),
-                                          mode: LaunchMode.externalApplication),
+                                  : _ready != null
+                                      ? _showUpdate
+                                      : () => _check(manual: true),
                               child: Text(_checking
-                                  ? '正在检查更新…'
-                                  : _update != null
-                                      ? '发现新版 $_update · 查看下载'
-                                      : 'v${_build ?? "—"} · ${_checkFailed ? "检查更新失败，重试" : "检查更新"}'))
+                                  ? (_update == null
+                                      ? '正在检查更新…'
+                                      : '正在核验并下载 $_update…')
+                                  : _ready != null
+                                      ? '$_update 已就绪 · ${Platform.isAndroid ? "安装更新" : "打开安装包目录"}'
+                                      : _checkFailed
+                                          ? '更新检查或下载失败，重试'
+                                          : 'v${_build ?? "—"} · 检查更新')),
+                          if (_update != null && _ready == null && !_checking)
+                            TextButton(
+                                onPressed: () => launchUrl(
+                                    Uri.https('poolai.online', '/releases/'),
+                                    mode: LaunchMode.externalApplication),
+                                child: Text('查看版本 $_update'))
                         ]))));
       });
 }

@@ -12,6 +12,29 @@ class DeskSession {
   String? account, pendingKey, error;
   List<Map<String, dynamic>>? devices;
   int _epoch = 0;
+  Timer? _expiry;
+  int? _deadline;
+
+  void _clear() {
+    _expiry?.cancel();
+    _deadline = null;
+    initialized = true;
+    account = pendingKey = null;
+    devices = null;
+    incoming = truncated = false;
+  }
+
+  bool expireIfDue() {
+    final deadline = _deadline;
+    if (deadline == null || DateTime.now().millisecondsSinceEpoch < deadline)
+      return false;
+    ++_epoch;
+    _clear();
+    busy = false;
+    error = '登录已过期，请重新登录';
+    changed();
+    return true;
+  }
 
   Future<void> cancel() async {
     if (pendingKey == null) return;
@@ -36,6 +59,7 @@ class DeskSession {
     changed();
     try {
       var reply = await call(action);
+      if (epoch != _epoch) return;
       if (reply['state'] == 'approval') {
         final info = reply['approval'] as Map;
         final url = Uri.parse(info['authorization_url'] as String);
@@ -67,6 +91,22 @@ class DeskSession {
           final status = reply['status'] as Map;
           final name = status['account_name'] as String;
           if (name.trim().isEmpty) throw const FormatException();
+          final expires = status['expires'];
+          if (expires is! int ||
+              status['logged_in'] != true ||
+              expires <= 0 ||
+              expires > 9000000000000) {
+            _clear();
+            throw const FormatException();
+          }
+          _deadline = expires * 1000;
+          if (expireIfDue()) return;
+          _expiry?.cancel();
+          _expiry = Timer(
+              Duration(
+                  milliseconds:
+                      _deadline! - DateTime.now().millisecondsSinceEpoch),
+              expireIfDue);
           account = name;
           initialized = true;
           incoming = status['incoming'] == true;
@@ -74,20 +114,28 @@ class DeskSession {
           devices = null;
           changed();
           try {
-            final data = (await call('devices'))['directory'] as Map;
+            final page = await call('devices');
+            if (epoch != _epoch || expireIfDue()) return;
+            if (page['state'] == 'signed_out' ||
+                page['reason'] == 'expired' ||
+                page['reason'] == 'denied') {
+              _clear();
+              return;
+            }
+            final data = page['directory'] as Map;
             devices = (data['devices'] as List).cast<Map<String, dynamic>>();
             truncated = data['truncated'] == true;
           } catch (_) {
-            error = '设备列表暂时不可用，请刷新重试';
+            if (epoch == _epoch) error = '设备列表暂时不可用，请刷新重试';
           }
           break;
         case 'signed_out':
-          initialized = true;
-          account = null;
-          devices = null;
-          incoming = truncated = false;
+          _clear();
           break;
         default:
+          if (action == 'current' &&
+              (reply['reason'] == 'expired' || reply['reason'] == 'denied'))
+            _clear();
           error = reply['reason'] == 'denied'
               ? '授权未通过，请重新确认'
               : reply['reason'] == 'expired' || reply['state'] == 'pending'
@@ -126,7 +174,8 @@ String? newestDeskVersion(Map build, Map catalog) {
   String best = build['version'];
   var parts = parse(best);
   for (final r in catalog['releases'] as List) {
-    if (r['channel'] != 'stable') continue;
+    if (r['channel'] != 'stable' &&
+        !(build['channel'] == 'preview' && r['channel'] == 'preview')) continue;
     if (!(r['artifacts'] as List).any((a) =>
         a['platform'] == build['platform'] &&
         (a['arch'] == build['arch'] ||

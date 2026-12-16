@@ -170,7 +170,7 @@ impl Identity {
             return Err(Error::Denied);
         }
         decode::<32>(&device.session)?;
-        if device.expires <= at || device.expires > at + 86430 {
+        if device.expires <= at || device.expires > at.saturating_add(30 * 86400 + 30) {
             return Err(Error::Expired);
         }
         Ok(Self {
@@ -220,6 +220,7 @@ impl Identity {
             account_name: self.device.account_name.clone(),
             incoming: logged_in && self.device.incoming,
             logged_in,
+            expires: self.device.expires,
         }
     }
 
@@ -368,6 +369,7 @@ pub struct PublicStatus {
     pub account_name: String,
     pub incoming: bool,
     pub logged_in: bool,
+    pub expires: i64,
 }
 
 pub struct SignedRequest {
@@ -540,6 +542,7 @@ impl CloudClient {
                     .join("/api/v1/desk/exchange")
                     .map_err(|_| Error::InvalidInput)?,
             )
+            .header("X-PoolAI-Login", "persistent-v1")
             .json(&serde_json::json!({"request_id":id,"verifier":&*enrollment.verifier}))
             .send()
             .await
@@ -600,6 +603,16 @@ mod tests {
             1000,
         )
         .unwrap()
+    }
+    #[test]
+    fn server_login_has_a_fixed_maximum_and_an_exclusive_deadline() {
+        let mut device = identity(false).device().clone();
+        device.expires = 1000 + 30 * 86400;
+        let id = Identity::from_approved([7; 32], device.clone(), 1000).unwrap();
+        assert!(id.public_status(device.expires - 1).logged_in);
+        assert!(!id.public_status(device.expires).logged_in);
+        device.expires += 31;
+        assert!(matches!(Identity::from_approved([7; 32], device, 1000), Err(Error::Expired)));
     }
     #[test]
     fn signed_request_binds_exact_body_session_path_and_nonce() {

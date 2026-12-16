@@ -20,7 +20,12 @@ Future<void> main() async {
   assert(session.error != null && session.pendingKey == null);
   responses['current'] = {
     'state': 'signed_in',
-    'status': {'account_name': 'test', 'incoming': true}
+    'status': {
+      'account_name': 'test',
+      'logged_in': true,
+      'expires': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 60,
+      'incoming': true
+    }
   };
   await session.run('current');
   assert(session.account == 'test' &&
@@ -43,6 +48,25 @@ Future<void> main() async {
   await session.run('logout');
   assert(
       session.devices == null && session.account == null && !session.incoming);
+  responses['current'] = {
+    'state': 'signed_in',
+    'status': {'account_name': 'expired', 'logged_in': true, 'expires': 1}
+  };
+  await session.run('current');
+  assert(session.account == null && session.devices == null && !session.busy);
+  responses['current'] = {
+    'state': 'signed_in',
+    'status': {
+      'account_name': 'restored',
+      'logged_in': true,
+      'expires': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 60
+    }
+  };
+  await session.run('current');
+  assert(session.account == 'restored');
+  responses['current'] = {'state': 'error', 'reason': 'denied'};
+  await session.run('current');
+  assert(session.account == null && session.devices == null);
   final build = {'platform': 'macos', 'arch': 'aarch64', 'version': '1.5.6'};
   Map release(String version, String platform, String arch,
           [String channel = 'stable']) =>
@@ -62,6 +86,8 @@ Future<void> main() async {
   ];
   final catalog = {'schema_version': 1, 'releases': candidates};
   assert(newestDeskVersion(build, catalog) == null);
+  assert(
+      newestDeskVersion({...build, 'channel': 'preview'}, catalog) == '1.6.0');
   candidates.addAll([
     release('1.5.10', 'macos', 'aarch64'),
     release('1.5.9', 'macos', 'aarch64'),
