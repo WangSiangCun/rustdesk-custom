@@ -1,5 +1,7 @@
 //! Account credentials belong to the authenticated host process, never Dart.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 mod connection;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub use connection::{attach_claim, Incoming};
 
 use hbb_common::{config::Config, tokio};
@@ -38,6 +40,7 @@ pub enum PublicRequest {
     EnableIncoming,
     DisableIncoming,
     Claim { hello: Hello, binding: [u8; 32] },
+    Devices,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PublicResponse(Value);
@@ -85,8 +88,11 @@ pub fn dispatch(command: &str) -> String {
         "begin" => PublicRequest::Begin,
         "poll" => PublicRequest::Poll,
         "current" => PublicRequest::Current,
+        "devices" => PublicRequest::Devices,
+        "build" => return json!({"version":env!("CARGO_PKG_VERSION"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH}).to_string(),
         "logout" => PublicRequest::Logout,
         "cancel" => PublicRequest::Cancel,
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         "enable-incoming" => PublicRequest::EnableIncoming,
         "disable-incoming" => PublicRequest::DisableIncoming,
         _ => return public_result(Err(Error::InvalidInput)).to_string(),
@@ -111,6 +117,12 @@ pub fn dispatch(command: &str) -> String {
         .and_then(|thread| thread.join().ok())
         .unwrap_or_else(|| public_result(Err(Error::Transport)).to_string())
 }
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn forward(request: PublicRequest) -> Result<PublicResponse, Error> {
+    // Mobile has no desktop service IPC. Use the same serialized native authority.
+    Ok(local_control(request).await)
+}
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 async fn forward(request: PublicRequest) -> Result<PublicResponse, Error> {
     let mut connection = crate::ipc::connect(1500, "")
         .await
@@ -187,9 +199,9 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
     match runtime.block_on(account.current(&cloud)) {
         Ok(Some(status)) => ACCESS_BLOCKED.store(!status.incoming, Ordering::SeqCst),
         Ok(None) => {}
-        Err(_) => {
-            account = DesktopAccount::default();
-        }
+        // An unavailable network is not a logout. Keep the sealed identity
+        // for retry, without granting incoming access on an unverified state.
+        Err(_) => ACCESS_BLOCKED.store(true, Ordering::SeqCst),
     }
     let cancellation = CANCELLATION.get_or_init(ApprovalCancellation::default);
     let mut active_generation = cancellation.generation();
@@ -225,6 +237,10 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
             result = Err(Error::Expired);
         }
         if persist {
+            if matches!(result, Err(Error::Transport)) {
+                let _ = reply.send(result);
+                continue;
+            }
             let sealed = if ACCESS_BLOCKED.load(Ordering::SeqCst) && account.incoming_allowed() {
                 Ok(None)
             } else {
@@ -272,6 +288,9 @@ async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudCli
             }
             None => json!({"state":"signed_out"}),
         },
+        Command::Public(PublicRequest::Devices) => {
+            json!({"state":"directory","directory":account.devices(cloud).await?})
+        }
         Command::Public(PublicRequest::Logout) => {
             account.logout(cloud).await?;
             json!({"state":"signed_out"})

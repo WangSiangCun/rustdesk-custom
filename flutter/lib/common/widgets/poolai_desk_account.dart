@@ -1,125 +1,335 @@
 import 'dart:async';
 import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_svg/flutter_svg.dart';
+import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
+import 'package:window_manager/window_manager.dart';
+import '../../common.dart' show globalKey, isDesktop, isWeb;
+import 'poolai_session.dart';
 
-import '../../common.dart';
-
-/// PoolAI browser approval uses an independent device session, not the
-/// RustDesk account token. Local close discards unredeemed approval entirely.
-class PoolAIDeskAccount extends StatefulWidget {
-  const PoolAIDeskAccount({super.key});
-
-  @override
-  State<PoolAIDeskAccount> createState() => _PoolAIDeskAccountState();
+bool get isPoolDesk =>
+    !isWeb &&
+    bind.mainGetBuildinOption(key: 'poolai-product-name') == 'PoolAIDesk';
+const _mint = Color(0xff72efae),
+    _violet = Color(0xff8b5cf6),
+    _bg = Color(0xff12141a),
+    _panel = Color(0xff1e1b2e);
+final _changes = ValueNotifier<int>(0);
+Future<Map<String, dynamic>> _native(String cmd) async =>
+    jsonDecode(await bind.mainGetCommon(key: 'poolai-desk:$cmd'))
+        as Map<String, dynamic>;
+final _session = DeskSession(
+    _native,
+    (url) => launchUrl(url, mode: LaunchMode.externalApplication),
+    () => _changes.value++);
+bool get hasDeskAccount => _session.account != null;
+ThemeData deskTheme(ThemeData base) => base.copyWith(
+    scaffoldBackgroundColor: _bg,
+    canvasColor: _bg,
+    cardColor: _panel,
+    primaryColor: _violet,
+    dividerColor: const Color(0xff394150),
+    appBarTheme: base.appBarTheme.copyWith(backgroundColor: _panel),
+    colorScheme: base.colorScheme.copyWith(
+        primary: const Color(0xffc4a7ff), surface: _panel, secondary: _mint),
+    inputDecorationTheme:
+        base.inputDecorationTheme.copyWith(fillColor: const Color(0xff20242c)));
+String? _update, _build;
+bool _checking = false, _checkFailed = false;
+Future<void> _check() async {
+  if (_checking) return;
+  _checking = true;
+  _changes.value++;
+  final client = http.Client();
+  try {
+    final build = await _native('build');
+    _build = build['version'];
+    final req =
+        http.Request('GET', Uri.https('poolai.online', '/releases/index.json'))
+          ..followRedirects = false;
+    final res = await client.send(req).timeout(const Duration(seconds: 8));
+    if (res.statusCode != 200) throw const FormatException();
+    final bytes = <int>[];
+    await for (final chunk in res.stream.timeout(const Duration(seconds: 8))) {
+      if (bytes.length + chunk.length > 1048576) throw const FormatException();
+      bytes.addAll(chunk);
+    }
+    _update = newestDeskVersion(build, jsonDecode(utf8.decode(bytes)) as Map);
+    _checkFailed = false;
+  } catch (_) {
+    _checkFailed = true;
+  } finally {
+    client.close();
+    _checking = false;
+    _changes.value++;
+  }
 }
 
-class _PoolAIDeskAccountState extends State<PoolAIDeskAccount> {
-  String? _account;
-  String? _publicKey;
-  bool _busy = false;
-  bool _error = false;
-  bool _pending = false;
-  bool _incoming = false;
+class _DeskGrid extends CustomPainter {
+  const _DeskGrid();
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = const Color(0x17735ea3);
+    for (double x = 0; x < size.width; x += 22) {
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), paint);
+    }
+    for (double y = 0; y < size.height; y += 22) {
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), paint);
+    }
+  }
 
+  @override
+  bool shouldRepaint(_DeskGrid oldDelegate) => false;
+}
+
+class DeskGate extends StatefulWidget {
+  final Widget child;
+  const DeskGate({super.key, required this.child});
+  @override
+  State<DeskGate> createState() => _GateState();
+}
+
+class _GateState extends State<DeskGate> with WidgetsBindingObserver {
+  late final Timer _refresh, _updates;
+  bool _wasSignedIn = false;
   @override
   void initState() {
     super.initState();
-    unawaited(_command('current'));
+    WidgetsBinding.instance.addObserver(this);
+    _changes.addListener(_onChange);
+    _refresh = Timer.periodic(const Duration(minutes: 2), (_) => _sync());
+    _updates = Timer.periodic(const Duration(hours: 6), (_) => _check());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _session.run('current');
+        _check();
+      }
+    });
+  }
+
+  void _onChange() {
+    if (_wasSignedIn && _session.account == null) {
+      globalKey.currentState?.popUntil((route) => route.isFirst);
+    }
+    _wasSignedIn = _session.account != null;
+  }
+
+  void _sync() {
+    if (_session.account != null) _session.run('current');
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _sync();
   }
 
   @override
   void dispose() {
-    if (_pending || _busy) {
-      unawaited(bind.mainGetCommon(key: 'poolai-desk:cancel').then<void>(
-          (_) {}, onError: (Object _) {}));
-    }
+    _refresh.cancel();
+    _updates.cancel();
+    _changes.removeListener(_onChange);
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
-  Future<Map<String, dynamic>> _call(String command) async {
-    final raw = await bind.mainGetCommon(key: 'poolai-desk:$command');
-    return jsonDecode(raw) as Map<String, dynamic>;
-  }
-
-  Future<void> _command(String command) async {
-    if (!mounted) return;
-    if (_busy) return;
-    setState(() { _busy = true; _error = false; });
-    try {
-      var result = await _call(command);
-      if (result['state'] == 'approval') {
-        if (!mounted) { await _call('cancel'); return; }
-        final approval = result['approval'] as Map<String, dynamic>;
-        final url = Uri.parse(approval['authorization_url'] as String);
-        if (url.scheme != 'https' || url.host != 'poolai.chat' ||
-            url.port != 443 || url.userInfo.isNotEmpty || url.path != '/desk/authorize') {
-          throw const FormatException('Unexpected authorization origin');
-        }
-        setState(() { _pending = true; _publicKey = approval['public_key'] as String; });
-        if (!await launchUrl(url, mode: LaunchMode.externalApplication)) {
-          throw const FormatException('Browser launch failed');
-        }
-        for (var attempt = 0; attempt < 80; attempt++) {
-          await Future<void>.delayed(const Duration(seconds: 2));
-          if (!mounted) return;
-          result = await _call('poll');
-          if (result['state'] != 'pending') break;
-        }
-      }
-      if (!mounted) return;
-      if (result['state'] == 'signed_in') {
-        final status = result['status'] as Map<String, dynamic>;
-        setState(() {
-          _account = status['account_name'] as String;
-          _incoming = status['incoming'] == true;
-        });
-      } else if (result['state'] == 'signed_out') {
-        setState(() { _account = null; _incoming = false; });
-      } else {
-        setState(() { _error = true; });
-      }
-    } catch (_) {
-      if (mounted) setState(() { _error = true; });
-    } finally {
-      if (_pending) {
-        try { await _call('cancel'); } catch (_) {}
-      }
-      if (mounted) setState(() { _pending = false; _publicKey = null; _busy = false; });
-    }
-  }
-
   @override
-  Widget build(BuildContext context) {
-    final account = _account;
-    final publicKey = _publicKey;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (account != null) SelectableText(account),
-        if (publicKey != null) SelectableText(publicKey),
-        if (account != null) SwitchListTile.adaptive(
-          contentPadding: EdgeInsets.zero,
-          value: _incoming,
-          title: Text(translate('Allow devices on my PoolAI account to connect without a password')),
-          subtitle: Text(translate('Only this device accepts account connections. Local 2FA and permissions still apply.')),
-          onChanged: _busy ? null : (enabled) {
-            if (!enabled) setState(() { _incoming = false; });
-            unawaited(_command(enabled ? 'enable-incoming' : 'disable-incoming'));
-          },
-        ),
-        if (_busy) const LinearProgressIndicator(),
-        if (_error) Text(translate('Failed'),
-            style: TextStyle(color: Theme.of(context).colorScheme.error)),
-        OutlinedButton(
-          onPressed: _busy ? null : () => _command(account == null ? 'begin' : 'logout'),
-          child: Text('PoolAI · ${translate(account == null ? 'Login' : 'Logout')}'),
-        ),
-      ],
-    );
-  }
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+      valueListenable: _changes,
+      builder: (context, _, __) => _session.account != null
+          ? widget.child
+          : Scaffold(
+              backgroundColor: _bg,
+              body: SafeArea(
+                  child: Column(children: [
+                if (isDesktop)
+                  Row(children: [
+                    Expanded(
+                        child:
+                            DragToMoveArea(child: const SizedBox(height: 42))),
+                    IconButton(
+                        onPressed: () => windowManager.minimize(),
+                        icon: const Icon(Icons.remove, color: Colors.white70)),
+                    IconButton(
+                        onPressed: () => windowManager.hide(),
+                        icon: const Icon(Icons.close, color: Colors.white70))
+                  ]),
+                const Expanded(
+                    child: CustomPaint(
+                        painter: _DeskGrid(),
+                        child: Center(
+                            child: SingleChildScrollView(
+                                padding: EdgeInsets.all(18),
+                                child: PoolAIDeskAccount()))))
+              ]))));
 }
 
+Future<bool?> deskDialog() async {
+  final context = globalKey.currentState?.overlay?.context;
+  if (context == null) return false;
+  await showDialog<void>(
+      context: context,
+      builder: (context) => Dialog(
+          backgroundColor: _panel,
+          insetPadding: const EdgeInsets.all(14),
+          child: const SingleChildScrollView(
+              child: PoolAIDeskAccount(close: true))));
+  return false; // This dialog never provisions an upstream RustDesk token.
+}
 
+class DeskAccountButton extends StatelessWidget {
+  const DeskAccountButton({super.key});
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+      valueListenable: _changes,
+      builder: (context, _, __) => TextButton.icon(
+          onPressed: deskDialog,
+          icon: const Icon(Icons.devices_rounded, color: _mint, size: 19),
+          style: TextButton.styleFrom(
+              backgroundColor: _panel, foregroundColor: Colors.white),
+          label: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: isDesktop ? 270 : 112),
+              child: Text(
+                  _update != null
+                      ? '新版 $_update · 我的设备'
+                      : _session.account ?? '我的设备',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis))));
+}
+
+class PoolAIDeskAccount extends StatelessWidget {
+  final bool close;
+  const PoolAIDeskAccount({super.key, this.close = false});
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+      valueListenable: _changes,
+      builder: (context, _, __) {
+        final s = _session;
+        final signed = s.account != null;
+        return Theme(
+            data: ThemeData.dark(useMaterial3: true).copyWith(
+                colorScheme:
+                    const ColorScheme.dark(primary: _mint, surface: _panel)),
+            child: Container(
+                width: 460,
+                padding: const EdgeInsets.all(22),
+                decoration: BoxDecoration(
+                    color: _panel,
+                    border: Border.all(color: const Color(0xff494060)),
+                    borderRadius: BorderRadius.circular(14)),
+                child: DefaultTextStyle(
+                    style: const TextStyle(
+                        fontSize: 14, height: 1.5, color: Colors.white70),
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(children: [
+                            SvgPicture.asset('assets/icon.svg',
+                                width: 34, height: 34),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                                child: Text('PoolAIDesk',
+                                    style: TextStyle(
+                                        fontSize: 19,
+                                        fontWeight: FontWeight.w700,
+                                        color: Colors.white))),
+                            if (close)
+                              IconButton(
+                                  onPressed: () => Navigator.pop(context),
+                                  icon: const Icon(Icons.close))
+                          ]),
+                          const SizedBox(height: 22),
+                          Text(s.account ?? '登录 PoolAI',
+                              style: const TextStyle(
+                                  fontSize: 21,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white)),
+                          if (!signed) const Text('使用中转站账号，在浏览器中确认本机登录。'),
+                          if (signed) ...[
+                            const SizedBox(height: 12),
+                            Row(children: [
+                              const Expanded(
+                                  child: Text('我的设备  /  已授权',
+                                      style: TextStyle(color: _mint))),
+                              IconButton(
+                                  tooltip: '刷新设备',
+                                  onPressed:
+                                      s.busy ? null : () => s.run('current'),
+                                  icon: const Icon(Icons.refresh))
+                            ]),
+                            for (final d
+                                in s.devices ?? const <Map<String, dynamic>>[])
+                              ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  leading: Icon(d['current'] == true
+                                      ? Icons.person_pin_rounded
+                                      : Icons.devices),
+                                  title: Text(d['current'] == true
+                                      ? "本机 · ${d['name']}"
+                                      : d['name']),
+                                  subtitle: SelectableText(d['remote_id']),
+                                  trailing: Text(
+                                      d['incoming'] == true ? '允许互联' : '已授权')),
+                            if (s.truncated) const Text('仅显示最近授权的 64 台设备'),
+                            if (isDesktop)
+                              SwitchListTile.adaptive(
+                                  contentPadding: EdgeInsets.zero,
+                                  value: s.incoming,
+                                  title: const Text('允许同账号设备免密连接本机'),
+                                  subtitle:
+                                      const Text('开启需重新授权，仍受本机权限和二次验证保护。'),
+                                  onChanged: s.busy
+                                      ? null
+                                      : (v) => s.run(v
+                                          ? 'enable-incoming'
+                                          : 'disable-incoming')),
+                          ],
+                          const SizedBox(height: 14),
+                          if (s.pendingKey != null) ...[
+                            const Text('请在浏览器核对设备公钥并确认'),
+                            SelectableText(s.pendingKey!),
+                            TextButton(
+                                onPressed: s.cancel, child: const Text('取消授权'))
+                          ],
+                          if (s.busy)
+                            const LinearProgressIndicator(color: _mint),
+                          if (s.error != null)
+                            Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 12),
+                                child: Text(s.error!,
+                                    style: const TextStyle(
+                                        color: Color(0xffffb8ad)))),
+                          if (signed)
+                            OutlinedButton(
+                                onPressed:
+                                    s.busy ? null : () => s.run('logout'),
+                                child: const Text('退出登录'))
+                          else if (!s.busy)
+                            FilledButton(
+                                style: FilledButton.styleFrom(
+                                    backgroundColor: _violet,
+                                    foregroundColor: Colors.white),
+                                onPressed: () =>
+                                    s.run(s.initialized ? 'begin' : 'current'),
+                                child: Text(
+                                    s.initialized ? '使用中转站账号登录' : '重新验证账号')),
+                          TextButton(
+                              onPressed: _checking
+                                  ? null
+                                  : () => _update == null
+                                      ? _check()
+                                      : launchUrl(
+                                          Uri.https(
+                                              'poolai.online', '/releases/'),
+                                          mode: LaunchMode.externalApplication),
+                              child: Text(_checking
+                                  ? '正在检查更新…'
+                                  : _update != null
+                                      ? '发现新版 $_update · 查看下载'
+                                      : 'v${_build ?? "—"} · ${_checkFailed ? "检查更新失败，重试" : "检查更新"}'))
+                        ]))));
+      });
+}

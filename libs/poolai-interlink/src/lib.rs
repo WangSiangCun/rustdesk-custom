@@ -238,7 +238,7 @@ impl Identity {
         }
         if !matches!(
             path.strip_prefix(DEVICE_PREFIX),
-            Some("current" | "logout" | "disable" | "issue" | "redeem" | "check")
+            Some("current" | "devices" | "logout" | "disable" | "issue" | "redeem" | "check")
         ) || body.len() > 16384
             || serde_json::from_slice::<serde_json::Value>(body).is_err()
         {

@@ -1,5 +1,6 @@
 // main window right pane
 
+import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -309,6 +310,7 @@ class _ConnectionPageState extends State<ConnectionPage>
         Expanded(
             child: Column(
           children: [
+            if (isPoolDesk) const Align(alignment: Alignment.centerRight, child: DeskAccountButton()),
             Row(
               children: [
                 Flexible(child: _buildRemoteIDTextField(context)),

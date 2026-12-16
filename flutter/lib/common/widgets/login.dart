@@ -722,6 +722,7 @@ Future<bool?> _openLoginDialogOnce() async {
 }
 
 Future<bool?> _openLoginDialog() async {
+  if (isPoolDesk) return deskDialog();
   final hideAccountPasswordLogin =
       bind.mainGetBuildinOption(key: kOptionHideAccountPasswordLogin) == 'Y';
   var username =
@@ -1003,7 +1004,6 @@ Future<bool?> _openLoginDialog() async {
               userFocusNode: userFocusNode,
             ),
           thirdAuthWidget(),
-          if (isDesktop) const PoolAIDeskAccount(),
         ],
       ),
       onCancel: onDialogCancel,

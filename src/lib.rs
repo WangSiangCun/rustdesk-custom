@@ -79,5 +79,5 @@ pub mod virtual_display_manager;
 
 mod kcp_stream;
 
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios"))]
 mod poolai_desk_account;

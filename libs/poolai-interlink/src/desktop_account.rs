@@ -24,6 +24,22 @@ pub struct BrowserApproval {
     pub public_key: String,
 }
 
+// Decode only public display data. Never pass the raw server response across FFI.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceDirectory {
+    devices: Vec<DirectoryEntry>,
+    truncated: bool,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryEntry {
+    name: String,
+    remote_id: String,
+    current: bool,
+    incoming: bool,
+}
+
 #[derive(Default)]
 pub struct DesktopAccount {
     pending: Option<Pending>,
@@ -164,6 +180,13 @@ impl DesktopAccount {
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub async fn devices(&mut self, cloud: &CloudClient) -> Result<DeviceDirectory> {
+        self.expire();
+        let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        let payload = cloud.signed(identity, "devices", &json!({})).await?;
+        serde_json::from_value(payload).map_err(|_| Error::Protocol)
     }
 
     pub async fn logout(&mut self, cloud: &CloudClient) -> Result<()> {
@@ -436,6 +459,14 @@ mod tests {
         approved.session = encode(&[4; 32]);
         approved.incoming = true;
         (account, signed_in, approved)
+    }
+
+    #[test]
+    fn directory_exposes_only_display_fields() {
+        let mut value = json!({"devices":[{"name":"Desk", "remote_id":"123456789", "current":true, "incoming":false}],"truncated":false});
+        assert!(serde_json::from_value::<DeviceDirectory>(value.clone()).is_ok());
+        value["devices"][0]["session"] = json!("unexpected");
+        assert!(serde_json::from_value::<DeviceDirectory>(value).is_err());
     }
 
     #[test]

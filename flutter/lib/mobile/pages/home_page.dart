@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/mobile/pages/server_page.dart';
 import 'package:flutter_hbb/mobile/pages/settings_page.dart';
@@ -77,7 +78,7 @@ class HomePageState extends State<HomePage> {
           appBar: AppBar(
             centerTitle: true,
             title: appTitle(),
-            actions: _pages.elementAt(_selectedIndex).appBarActions,
+            actions: [if (isPoolDesk) const DeskAccountButton(), ..._pages.elementAt(_selectedIndex).appBarActions],
           ),
           bottomNavigationBar: BottomNavigationBar(
             key: navigationBarKey,

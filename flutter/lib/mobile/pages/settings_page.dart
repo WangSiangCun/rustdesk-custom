@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -736,7 +737,9 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     final settings = SettingsList(
       sections: [
         customClientSection,
-        if (!bind.isDisableAccount())
+        if (isPoolDesk)
+          SettingsSection(tiles:[SettingsTile(title: const Text('PoolAI · 我的设备'), leading: const Icon(Icons.devices), onPressed: (_) => deskDialog())])
+        else if (!bind.isDisableAccount())
           SettingsSection(
             title: Text(translate('Account')),
             tiles: [
@@ -933,7 +936,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 });
               },
             ),
-          if (!bind.isDisableAccount())
+          if (!isPoolDesk && !bind.isDisableAccount())
             SettingsTile.switchTile(
               title: Text(translate('note-at-conn-end-tip')),
               initialValue: _allowAskForNoteAtEndOfConnection,

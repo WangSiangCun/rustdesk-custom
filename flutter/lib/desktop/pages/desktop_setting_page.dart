@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -664,7 +665,7 @@ class _GeneralState extends State<_General> {
       ));
     }
 
-    if (!bind.isDisableAccount()) {
+    if (!isPoolDesk && !bind.isDisableAccount()) {
       children.add(_OptionCheckBox(
         context,
         'note-at-conn-end-tip',
@@ -2331,7 +2332,7 @@ class _AccountState extends State<_Account> {
     return ListView(
       controller: scrollController,
       children: [
-        _Card(title: 'Account', children: [accountAction(), useInfo()]),
+        if (isPoolDesk) const Center(child: PoolAIDeskAccount()) else _Card(title: 'Account', children: [accountAction(), useInfo()]),
       ],
     ).marginOnly(bottom: _kListViewBottomMargin);
   }
