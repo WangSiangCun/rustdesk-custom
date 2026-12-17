@@ -1,0 +1,126 @@
+def compileApp(String platform) {
+    deleteDir()
+    checkout([$class: 'GitSCM', branches: [[name: env.RELEASE_SHA]],
+        userRemoteConfigs: [[url: 'https://github.com/WangSiangCun/rustdesk-custom.git']],
+        extensions: [[$class: 'SubmoduleOption', recursiveSubmodules: true, trackingSubmodules: false]]])
+    if (isUnix()) {
+        sh 'bash deploy/jenkins/build.sh ' + platform + ' $DESK_VERSION $DESK_CODE'
+    } else {
+        bat 'bash deploy/jenkins/build.sh windows %DESK_VERSION% %DESK_CODE%'
+    }
+    stash name: platform, includes: 'dist/*.revision,dist/*.exe,dist/*.dmg,dist/*.ipa,dist/aligned.apk'
+}
+
+pipeline {
+    agent none
+    options {
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+        timestamps()
+        timeout(time: 180, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+    triggers { cron('H/15 * * * *') }
+    stages {
+        stage('Resolve trigger and pin source') {
+            agent { label 'sub-ci-release' }
+            steps {
+                deleteDir()
+                script {
+                    def causes = currentBuild.getBuildCauses()
+                    if (causes.size() != 1) { error('Ambiguous trigger') }
+                    def cause = causes[0]._class
+                    if (cause == 'hudson.model.Cause$UserIdCause') {
+                        env.DESK_MODE = 'release'
+                    } else if (cause == 'hudson.triggers.TimerTrigger$TimerTriggerCause') {
+                        env.DESK_MODE = 'sync'
+                    } else { error('Unrecognized trigger') }
+                    checkout scm
+                    if (env.DESK_MODE == 'release') {
+                        def candidate = sh(script: 'python3 .github/scripts/poolai_candidate.py verify', returnStdout: true).trim().tokenize()
+                        env.DESK_VERSION = candidate[0].substring(8)
+                        env.RELEASE_SHA = candidate[1]
+                        env.DESK_CODE = candidate[2]
+                        env.SOURCE_DATE_EPOCH = sh(script: 'git show -s --format=%ct HEAD', returnStdout: true).trim()
+                        env.PRIOR_TAG = sh(script: 'python3 deploy/jenkins/previous.py', returnStdout: true).trim()
+                        currentBuild.displayName = '#' + env.BUILD_NUMBER + ' ' + candidate[0]
+                        withCredentials([string(credentialsId: 'poolaidesk-github-release', variable: 'DESK_RELEASE_TOKEN')]) {
+                            sh 'set +x; test -n "$DESK_RELEASE_TOKEN"'
+                        }
+                    }
+                    stash name: 'control', includes: 'deploy/jenkins/**'
+                }
+            }
+        }
+        stage('Build pinned source') {
+            when { expression { env.DESK_MODE == 'release' } }
+            failFast true
+            parallel {
+                stage('Windows x64') {
+                    agent { label 'poolaidesk-windows' }
+                    steps { script { compileApp('windows') } }
+                }
+                stage('macOS Apple Silicon') {
+                    agent { label 'poolaidesk-macos' }
+                    steps { script { compileApp('macos') } }
+                }
+                stage('iOS self-sign') {
+                    agent { label 'poolaidesk-macos' }
+                    steps { script { compileApp('ios') } }
+                }
+                stage('Android universal') {
+                    agent { label 'poolaidesk-android' }
+                    steps { script { compileApp('android') } }
+                }
+            }
+        }
+        stage('Sign, test and publish') {
+            when {
+                beforeAgent true
+                expression { env.DESK_MODE == 'release' }
+            }
+            agent { label 'poolaidesk-android' }
+            steps {
+                deleteDir()
+                checkout scm
+                sh 'test "$(git rev-parse HEAD)" = "$RELEASE_SHA"'
+                unstash 'windows'
+                unstash 'macos'
+                unstash 'ios'
+                unstash 'android'
+                withCredentials([file(credentialsId: 'poolaidesk-android-keystore', variable: 'DESK_STORE'),
+                                 string(credentialsId: 'poolaidesk-android-store-password', variable: 'STORE_PASSWORD'),
+                                 string(credentialsId: 'poolaidesk-android-key-password', variable: 'KEY_PASSWORD')]) {
+                    sh 'set +x; "$ANDROID_BUILD_TOOLS/apksigner" sign --ks "$DESK_STORE" --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --out "dist/PoolAIDesk-${DESK_VERSION}-universal.apk" dist/aligned.apk'
+                }
+                sh 'python3 deploy/jenkins/release.py dist $DESK_VERSION $DESK_CODE'
+                sh 'python3 deploy/jenkins/check_packages.py dist'
+                sh 'python3 deploy/jenkins/gate.py dist'
+                sh 'cd flutter && flutter pub get --enforce-lockfile && dart --enable-asserts --packages=.dart_tool/package_config.json ../deploy/jenkins/upgrade.dart "${PRIOR_TAG#poolai-v}" ../dist/poolai-release.json'
+                stash name: 'manifest', includes: 'dist/poolai-release.json'
+                archiveArtifacts artifacts: 'dist/poolai-release.json,dist/*.revision', fingerprint: true
+                withCredentials([string(credentialsId: 'poolaidesk-github-release', variable: 'DESK_RELEASE_TOKEN')]) {
+                    sh 'set +x; python3 deploy/jenkins/publish.py dist'
+                }
+            }
+            post { always { deleteDir() } }
+        }
+        stage('Synchronize downloads only') {
+            agent { label 'sub-ci-release' }
+            steps {
+                deleteDir()
+                unstash 'control'
+                withCredentials([sshUserPrivateKey(credentialsId: 'poolai-website-cn-publish', keyFileVariable: 'CN_KEY')]) {
+                    sh 'bash deploy/jenkins/sync.sh'
+                }
+                script {
+                    if (env.DESK_MODE == 'release') {
+                        unstash 'manifest'
+                        sh 'python3 deploy/jenkins/verify_site.py dist/poolai-release.json "$PRIOR_TAG"'
+                    }
+                }
+            }
+            post { always { deleteDir() } }
+        }
+    }
+}

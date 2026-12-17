@@ -1,0 +1,5 @@
+PoolAIDesk 1.5.9（77），基于 RustDesk 二次开发。
+设备列表显示系统类型，改进服务启动提示和同账号互联状态显示。
+中继可用时缩短直连等待时间，设备仍需先开启同账号互联。
+Windows 安装包未做 Authenticode 签名。macOS 为 Apple 芯片版，使用临时签名，未公证。
+iPhone 提供未签名 IPA，需在电脑上用自己的 Apple ID 签名并定期续签，不能直接在 Safari 安装。
