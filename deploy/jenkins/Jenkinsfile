@@ -55,7 +55,7 @@ pipeline {
                     env.DESK_HOME = env.DESK_TOOLS + '/home'
                     env.PUB_CACHE = env.DESK_TOOLS + '/pub-cache'
                     env.DESK_NODE = env.NODE_NAME
-                    env.ANDROID_BUILD_TOOLS = sh(script: 'printf %s "${ANDROID_BUILD_TOOLS:-${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}/build-tools/36.0.0}"', returnStdout: true).trim()
+                    env.ANDROID_BUILD_TOOLS = env.ANDROID_BUILD_TOOLS ?: (env.DESK_TOOLS + '/android-36.0.0')
                     env.FLUTTER_SUPPRESS_ANALYTICS = 'true'
                     env.CI = 'true'
                     if (sh(script: 'bash deploy/jenkins/prepare_host.sh bootstrap', returnStatus: true) != 0) {

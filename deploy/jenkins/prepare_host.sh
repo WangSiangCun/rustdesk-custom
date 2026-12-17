@@ -7,20 +7,28 @@ if [[ "${1:-}" == bootstrap ]]; then
   umask 077
   mkdir -p "$DESK_TOOLS"
   [[ -O "$DESK_TOOLS" && ! -L "$DESK_TOOLS" ]] || exit 2
-  sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
-  if [[ "${ANDROID_BUILD_TOOLS:-}" == "$sdk/build-tools/36.0.0" && ! -x "$sdk/build-tools/36.0.0/apksigner" ]]; then
-    manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-    if [[ ! -x "$manager" ]]; then manager=$(command -v sdkmanager || true); fi
-    if [[ -x "$manager" && -s "$sdk/licenses/android-sdk-license" ]]; then
-      "$manager" --sdk_root="$sdk" --install 'build-tools;36.0.0' </dev/null
-    else
-      echo 'DESK_ANDROID_SETUP: configure approved SDK with build-tools 36.0.0, or sdkmanager and accepted licenses' >&2
-    fi
-  fi
   export HOME="${DESK_HOME:?missing job-local tool home}"
   mkdir -p "$HOME" "${PUB_CACHE:?missing job-local pub cache}"
   [[ -O "$HOME" && ! -L "$HOME" && -w "$HOME" && -w "$PUB_CACHE" ]] || exit 2
   echo DESK_CACHE_WRITABLE
+  # Build Tools 36.0.0, pinned from the approved Google Linux x86_64 distribution.
+  if [[ "$ANDROID_BUILD_TOOLS" == "$DESK_TOOLS/android-36.0.0" ]]; then
+    [[ ! -L "$ANDROID_BUILD_TOOLS" ]] || exit 2
+    if [[ ! -d "$ANDROID_BUILD_TOOLS" ]]; then
+      stage=$(mktemp -d "$DESK_TOOLS/android.XXXXXXXX")
+      trap 'rm -rf -- "${stage:?}"' EXIT
+      curl -fsS --proto '=https' --proto-redir '=https' -L --retry 2 --connect-timeout 15 --max-time 180 \
+        -o "$stage/sdk.zip" https://dl.google.com/android/repository/build-tools_r36_linux.zip
+      echo "5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b  $stage/sdk.zip" | sha256sum -c -
+      python3 -m zipfile -e "$stage/sdk.zip" "$stage"
+      grep -Fxq 'Pkg.Revision=36.0.0' "$stage/android-16/source.properties"
+      chmod 700 "$stage/android-16/"{aapt,apksigner,zipalign}
+      mv -T "$stage/android-16" "$ANDROID_BUILD_TOOLS"
+      rm -rf -- "${stage:?}"
+      trap - EXIT
+    fi
+    [[ -O "$ANDROID_BUILD_TOOLS" ]] || exit 2
+  fi
   if [[ ! -x "$DESK_TOOLS/flutter/bin/flutter" ]]; then
     for tool in curl tar xz sha256sum; do command -v "$tool" >/dev/null || { echo "DESK_MISSING: $tool" >&2; exit 2; }; done
     [[ "$(df -Pk "$DESK_TOOLS" | awk 'END{print $4}')" -ge 6291456 ]] || { echo DESK_LOW_DISK >&2; exit 2; }
@@ -54,7 +62,15 @@ if (( ${#missing[@]} )); then
   exit 2
 fi
 case "${1:?missing mode}" in
-  check) "$ANDROID_BUILD_TOOLS/apksigner" version ;;
+  check)
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "${scratch:?}"' EXIT
+    python3 -m zipfile -c "$scratch/probe.zip" deploy/jenkins/prepare_host.sh
+    "$ANDROID_BUILD_TOOLS/zipalign" -P 16 4 "$scratch/probe.zip" "$scratch/aligned.zip"
+    "$ANDROID_BUILD_TOOLS/zipalign" -c -P 16 4 "$scratch/aligned.zip"
+    "$ANDROID_BUILD_TOOLS/aapt" list "$scratch/aligned.zip" | grep -Fxq prepare_host.sh
+    "$ANDROID_BUILD_TOOLS/apksigner" version
+    echo DESK_ANDROID_TOOLS_OK ;;
   package)
     python3 deploy/jenkins/release.py dist "$DESK_VERSION" "$DESK_CODE" ipa
     unsigned="dist/PoolAIDesk-$DESK_VERSION-universal-unsigned.apk"
