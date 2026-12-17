@@ -11,10 +11,10 @@ def fetch(origin, path, file, partial=False):
     args = ['curl', '--silent','--show-error','--fail','--max-time','240','--retry','2',
             '--proto','=https','-o',str(file),'-w','%{http_code}']
     if origin:
-        args += ['--resolve','poolai.site:443:47.103.120.1','--noproxy','poolai.site']
+        args += ['--resolve','poolai.online:443:47.103.120.1','--noproxy','poolai.online']
     if partial:
         args += ['--range','0-0']
-    status = subprocess.check_output(args+['https://poolai.site'+path], text=True)
+    status = subprocess.check_output(args+['https://poolai.online'+path], text=True)
     require(status == ('206' if partial else '200'), 'wrong HTTP status '+status)
 
 

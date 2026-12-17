@@ -31,7 +31,7 @@ const _releases = '/repos/WangSiangCun/rustdesk-custom/releases';
 Future<Map> discoverDeskUpdates(http.Client client) async {
   try {
     final data = await deskJson(
-        client, Uri.https('poolai.site', '/releases/index.json'));
+        client, Uri.https('poolai.online', '/releases/index.json'));
     if (data is Map && data['schema_version'] == 1 && data['releases'] is List)
       return data;
     throw const FormatException();
@@ -139,7 +139,7 @@ class DeskPackage {
       http.Client client, Object? assetId) async {
     try {
       return await _request(
-          client, Uri.https('poolai.site', '/downloads/$tag/$name'));
+          client, Uri.https('poolai.online', '/downloads/$tag/$name'));
     } on Exception {
       if (assetId is! int || assetId <= 0) throw const FormatException();
       final url = Uri.https('api.github.com', '$_releases/assets/$assetId');

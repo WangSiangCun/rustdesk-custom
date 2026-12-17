@@ -503,7 +503,7 @@ class PoolAIDeskAccount extends StatelessWidget {
                           if (_update != null && _ready == null && !_checking)
                             TextButton(
                                 onPressed: () => launchUrl(
-                                    Uri.https('poolai.site', '/releases/'),
+                                    Uri.https('poolai.online', '/releases/'),
                                     mode: LaunchMode.externalApplication),
                                 child: Text('查看版本 $_update'))
                         ]))));

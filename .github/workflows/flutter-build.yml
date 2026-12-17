@@ -75,7 +75,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
-  VERSION: "1.5.10"
+  VERSION: "1.5.11"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
@@ -1081,6 +1081,13 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+
+      - name: Verify PoolAIDesk signing before compilation
+        if: ${{ inputs.poolai-candidate }}
+        env:
+          POOLAIDESK_MAC_SIGNING_P12: ${{ secrets.POOLAIDESK_MAC_SIGNING_P12 }}
+          POOLAIDESK_MAC_SIGNING_PASSWORD: ${{ secrets.POOLAIDESK_MAC_SIGNING_PASSWORD }}
+        run: python3 .github/macos-signing/smoke-test.py
 
       - name: Import the codesign cert
         if: env.MACOS_P12_BASE64 != null
