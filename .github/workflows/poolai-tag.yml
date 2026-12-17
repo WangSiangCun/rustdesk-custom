@@ -1,0 +1,20 @@
+name: PoolAIDesk candidate tag
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency:
+  group: poolai-main-tag
+  cancel-in-progress: false
+jobs:
+  tag:
+    if: github.repository == 'WangSiangCun/rustdesk-custom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+      - name: Check release versions and create a candidate only
+        run: python3 .github/scripts/poolai_candidate.py create
