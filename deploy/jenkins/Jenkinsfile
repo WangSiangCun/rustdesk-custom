@@ -35,9 +35,6 @@ pipeline {
                         env.SOURCE_DATE_EPOCH = sh(script: 'git show -s --format=%ct HEAD', returnStdout: true).trim()
                         env.PRIOR_TAG = sh(script: 'python3 deploy/jenkins/previous.py', returnStdout: true).trim()
                         currentBuild.displayName = '#' + env.BUILD_NUMBER + ' ' + candidate[0]
-                        withCredentials([string(credentialsId: 'poolaidesk-github-release', variable: 'DESK_RELEASE_TOKEN')]) {
-                            sh 'set +x; test -n "$DESK_RELEASE_TOKEN"'
-                        }
                     }
                 }
             }
@@ -52,11 +49,33 @@ pipeline {
                 deleteDir()
                 unstash 'control'
                 sh 'python3 -m unittest discover -s deploy/jenkins -p test_hosted_build.py > mock-build.log'
-                sh 'bash deploy/jenkins/prepare_host.sh check'
-                withCredentials([file(credentialsId: 'poolaidesk-android-keystore', variable: 'DESK_STORE'),
-                                 string(credentialsId: 'poolaidesk-android-store-password', variable: 'STORE_PASSWORD'),
-                                 string(credentialsId: 'poolaidesk-android-key-password', variable: 'KEY_PASSWORD')]) {
-                    sh 'set +x; test -s "$DESK_STORE" && test -n "$STORE_PASSWORD" && test -n "$KEY_PASSWORD"'
+                script {
+                    def failed = []
+                    if (sh(script: 'bash deploy/jenkins/prepare_host.sh check', returnStatus: true) != 0) {
+                        failed.add('release tools')
+                    }
+                    def checks = [
+                        'poolaidesk-github-release': string(credentialsId: 'poolaidesk-github-release', variable: 'CHECK_TEXT'),
+                        'poolaidesk-android-keystore': file(credentialsId: 'poolaidesk-android-keystore', variable: 'CHECK_FILE'),
+                        'poolaidesk-android-store-password': string(credentialsId: 'poolaidesk-android-store-password', variable: 'CHECK_TEXT'),
+                        'poolaidesk-android-key-password': string(credentialsId: 'poolaidesk-android-key-password', variable: 'CHECK_TEXT')
+                    ]
+                    for (id in checks.keySet().toList()) {
+                        try {
+                            withCredentials([checks[id]]) {
+                                if (id == 'poolaidesk-android-keystore') {
+                                    sh 'set +x; test -s "$CHECK_FILE"'
+                                } else {
+                                    sh 'set +x; test -n "$CHECK_TEXT"'
+                                }
+                            }
+                        } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException interrupted) {
+                            throw interrupted
+                        } catch (Exception ignored) {
+                            failed.add(id)
+                        }
+                    }
+                    if (failed) { error('DESK_PREFLIGHT: ' + failed.join(', ')) }
                 }
                 withCredentials([string(credentialsId: 'poolaidesk-github-release', variable: 'DESK_RELEASE_TOKEN')]) {
                     sh 'set +x; python3 deploy/jenkins/hosted_build.py dispatch'

@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
-: "${ANDROID_BUILD_TOOLS:?Set the managed Android build-tools directory on the release agent}"
-for tool in zipalign apksigner aapt; do
-  test -x "$ANDROID_BUILD_TOOLS/$tool" || { echo "Missing Android tool: $tool" >&2; exit 1; }
+missing=()
+for tool in java dart flutter python3; do
+  command -v "$tool" >/dev/null || missing+=("$tool")
 done
-for tool in java dart flutter python3; do command -v "$tool" >/dev/null || { echo "Missing: $tool" >&2; exit 1; }; done
-python3 -c 'import tomllib, hashlib; assert hasattr(hashlib, "file_digest")'
+if [[ -z "${ANDROID_BUILD_TOOLS:-}" ]]; then
+  missing+=(ANDROID_BUILD_TOOLS)
+else
+  for tool in zipalign apksigner aapt; do
+    [[ -x "$ANDROID_BUILD_TOOLS/$tool" ]] || missing+=("$tool")
+  done
+fi
+if command -v python3 >/dev/null && ! python3 -c 'import tomllib, hashlib; assert hasattr(hashlib, "file_digest")' 2>/dev/null; then
+  missing+=(python3.11+)
+fi
+if (( ${#missing[@]} )); then
+  echo "DESK_MISSING_TOOLS: ${missing[*]}" >&2
+  exit 2
+fi
 case "${1:?missing mode}" in
   check) "$ANDROID_BUILD_TOOLS/apksigner" version ;;
   package)
