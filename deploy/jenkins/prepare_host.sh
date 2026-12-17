@@ -17,6 +17,10 @@ if [[ "${1:-}" == bootstrap ]]; then
       echo 'DESK_ANDROID_SETUP: configure approved SDK with build-tools 36.0.0, or sdkmanager and accepted licenses' >&2
     fi
   fi
+  export HOME="${DESK_HOME:?missing job-local tool home}"
+  mkdir -p "$HOME" "${PUB_CACHE:?missing job-local pub cache}"
+  [[ -O "$HOME" && ! -L "$HOME" && -w "$HOME" && -w "$PUB_CACHE" ]] || exit 2
+  echo DESK_CACHE_WRITABLE
   if [[ ! -x "$DESK_TOOLS/flutter/bin/flutter" ]]; then
     for tool in curl tar xz sha256sum; do command -v "$tool" >/dev/null || { echo "DESK_MISSING: $tool" >&2; exit 2; }; done
     [[ "$(df -Pk "$DESK_TOOLS" | awk 'END{print $4}')" -ge 6291456 ]] || { echo DESK_LOW_DISK >&2; exit 2; }
