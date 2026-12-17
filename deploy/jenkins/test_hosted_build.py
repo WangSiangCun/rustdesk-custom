@@ -6,6 +6,25 @@ from unittest.mock import patch
 import zipfile
 
 import hosted_build as h
+from previous import select_previous
+
+
+class PreviousReleaseTest(unittest.TestCase):
+    def test_unpublished_candidate_is_not_previous_deployment(self):
+        catalog = {'schema_version': 1, 'releases': [
+            {'id': 'poolai-v1.5.9', 'version': '1.5.9', 'channel': 'stable'},
+            {'id': 'poolai-v1.5.8', 'version': '1.5.8', 'channel': 'stable'}]}
+        tags = ['poolai-v1.5.8', 'poolai-v1.5.9', 'poolai-v1.5.10', 'poolai-v1.5.11']
+        self.assertEqual(select_previous(catalog, '1.5.11', tags), 'poolai-v1.5.9')
+        for row, current, known in [
+            ({'schema_version': 2, 'releases': []}, '1.5.11', tags),
+            (catalog, '1.5.8', tags),
+            (catalog, '1.5.11', ['poolai-v1.5.8']),
+            ({'schema_version': 1, 'releases': []}, '1.5.11', tags),
+        ]:
+            with self.subTest(catalog=row, current=current, tags=known):
+                with self.assertRaises(ValueError):
+                    select_previous(row, current, known)
 
 
 class HostedBuildTest(unittest.TestCase):
