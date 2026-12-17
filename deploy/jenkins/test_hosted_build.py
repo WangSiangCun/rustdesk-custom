@@ -1,0 +1,112 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import hosted_build as h
+
+
+class HostedBuildTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.output = self.dir / 'dist'
+        self.sha = '7' * 40
+        self.version = '1.5.9'
+        self.dispatches = []
+        self.runs = {}
+        self.listings = {}
+        self.archives = {}
+        for rid, (workflow, platforms) in enumerate(h.WORKFLOWS.items(), 100):
+            repo = {'full_name': h.REPO}
+            self.runs[rid] = dict(id=rid, path='.github/workflows/' + workflow, event='workflow_dispatch',
+                                  head_sha=self.sha, repository=repo, head_repository=repo, run_attempt=1,
+                                  status='completed', conclusion='success')
+            items = []
+            for platform in platforms:
+                name, template = h.PACKAGES[platform]
+                archive = self.dir / (platform + '.zip')
+                with zipfile.ZipFile(archive, 'w') as z:
+                    z.writestr(template.format(self.version), platform.encode())
+                self.archives[name] = archive
+                items.append(dict(id=len(self.archives), name=name, expired=False,
+                                  workflow_run=dict(id=rid, head_sha=self.sha), digest='sha256:' + h.digest(archive)))
+            self.listings[rid] = dict(total_count=len(items), artifacts=items)
+
+    def api(self, path, payload=None):
+        if payload is not None:
+            self.assertEqual(payload, {'ref': 'poolai-v1.5.9'})
+            self.dispatches.append(path)
+            return dict(workflow_run_id=99 + len(self.dispatches))
+        rid = int(path.split('/')[1])
+        return self.listings[rid] if '/artifacts' in path else self.runs[rid]
+
+    def build(self):
+        self.dispatches.clear()
+        def download(item, path):
+            path.write_bytes(self.archives[item['name']].read_bytes())
+        with patch.object(h, 'github', self.api), patch.object(h, 'download_artifact', download), \
+                patch.object(h, 'remote_identity', return_value=(self.sha, self.sha)):
+            receipt = h.dispatch(self.version, self.sha, self.output)
+            h.collect_all(json.loads(json.dumps(receipt)), self.version, self.sha, self.output)
+
+    def test_pending_does_not_redispatch(self):
+        with patch.object(h, 'github', self.api), patch.object(h, 'remote_identity', return_value=(self.sha, self.sha)):
+            receipt = h.dispatch(self.version, self.sha, self.output)
+            with patch.dict(self.runs[100], status='queued', conclusion=None):
+                self.assertFalse(h.ready(receipt, self.version, self.sha))
+                with self.assertRaises(ValueError):
+                    h.collect_all(receipt, self.version, self.sha, self.output)
+                with patch.dict(self.runs[102], conclusion='failure'), self.assertRaises(ValueError):
+                    h.ready(receipt, self.version, self.sha)
+            self.assertTrue(h.ready(receipt, self.version, self.sha))
+            self.assertEqual(len(self.dispatches), 3)
+            self.assertFalse(self.output.exists())
+
+    def test_corrupt_dispatch_receipt(self):
+        with patch.object(h, 'github', self.api), patch.object(h, 'remote_identity', return_value=(self.sha, self.sha)):
+            receipt = h.dispatch(self.version, self.sha, self.output)
+        with patch.object(h, 'github') as api:
+            for key, value in [('sha', '0'*40), ('tag', 'old'), ('runs', {}), ('runs', dict.fromkeys(h.WORKFLOWS, 3))]:
+                with patch.dict(receipt, {key: value}), self.assertRaises(ValueError):
+                    h.ready(receipt, self.version, self.sha)
+            api.assert_not_called()
+
+    def test_three_runs_four_packages(self):
+        self.build()
+        self.assertEqual(len(set(self.dispatches)), 3)
+        data = json.loads((self.output / 'provenance.json').read_bytes())
+        self.assertEqual(set(data['artifacts']), {'windows', 'macos', 'ios', 'android'})
+        for platform, receipt in data['artifacts'].items():
+            self.assertEqual((self.output / receipt['file']).read_bytes(), platform.encode())
+            self.assertEqual((self.output / (platform + '.revision')).read_text().strip(), self.sha)
+
+    def test_invalid_run(self):
+        for field, value in [('head_sha', '1' * 40), ('event', 'push'), ('conclusion', 'failure'),
+                             ('run_attempt', 2), ('path', 'other.yml')]:
+            with self.subTest(field=field), patch.dict(self.runs[100], {field: value}):
+                with self.assertRaises(ValueError):
+                    self.build()
+                self.assertFalse(self.output.exists())
+
+    def test_invalid_artifact(self):
+        item = self.listings[102]['artifacts'][0]
+        for field, value in [('digest', 'bad'), ('expired', True), ('workflow_run', {'id': 55}), ('name', 'stale')]:
+            with self.subTest(field=field), patch.dict(item, {field: value}):
+                with self.assertRaises(ValueError):
+                    self.build()
+                self.assertFalse(self.output.exists())
+
+    def test_no_dispatch_on_moved_tag(self):
+        with patch.object(h, 'remote_identity', return_value=(self.sha, '1' * 40)), \
+                patch.object(h, 'github') as api, self.assertRaises(ValueError):
+            receipt = h.dispatch(self.version, self.sha, self.output)
+            h.collect_all(json.loads(json.dumps(receipt)), self.version, self.sha, self.output)
+        api.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
