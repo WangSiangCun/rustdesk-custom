@@ -87,7 +87,9 @@ def discover(app):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--keychain', required=True)
+    parser.add_argument('--keychain')
+    parser.add_argument('--p12')
+    parser.add_argument('--p12-password-file')
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('app', type=Path)
     args = parser.parse_args()
@@ -98,8 +100,18 @@ def main():
             raise ValueError('Refusing an installed Applications target')
     if args.report.resolve() == app or app in args.report.resolve().parents:
         raise ValueError('Write the report outside the app bundle')
-    kc = Path(args.keychain).resolve(strict=True)
-    SIGNER.existing_owned(kc)
+    memory = bool(args.p12)
+    if memory:
+        if args.keychain or not args.p12_password_file:
+            raise ValueError('Use --p12 with --p12-password-file, without --keychain')
+        spec = importlib.util.spec_from_file_location('memory_signer', Path(__file__).with_name('memory-signing.py'))
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+    else:
+        if not args.keychain or args.p12_password_file:
+            raise ValueError('Use either --keychain or the two P12 options')
+        kc = Path(args.keychain).resolve(strict=True)
+        SIGNER.existing_owned(kc)
     SIGNER.assert_public_cert()
     targets = discover(app)
     before = {p: describe(p)[1] for p in targets}
@@ -109,13 +121,18 @@ def main():
             identifier = signature['identifier']
             SIGNER.requirement(identifier)
             command = ['/usr/bin/codesign', '--force', '--sign', SIGNER.PIN_SHA1,
-                       '--keychain', kc, '--timestamp=none', '--identifier', identifier,
+                       '--keychain', args.keychain or '', '--timestamp=none', '--identifier', identifier,
                        '--preserve-metadata=flags,runtime']
+            ent = None
             if signature['entitlements'] is not None:
                 ent = Path(tmp) / (str(index) + '.plist')
                 ent.write_bytes(plistlib.dumps(signature['entitlements']))
                 command += ['--entitlements', ent]
-            SIGNER.run(command + [target])
+            if memory:
+                native.sign_object(args.p12, args.p12_password_file, target, identifier,
+                                   SIGNER.PIN_SHA256, entitlements=ent, preserve=True)
+            else:
+                SIGNER.run(command + [target])
             SIGNER.verify(target, identifier)
     objects = []
     for target in targets:

@@ -22,7 +22,9 @@ jobs:
         env:
           POOLAIDESK_MAC_SIGNING_P12: ${{ secrets.POOLAIDESK_MAC_SIGNING_P12 }}
           POOLAIDESK_MAC_SIGNING_PASSWORD: ${{ secrets.POOLAIDESK_MAC_SIGNING_PASSWORD }}
-        run: python3 .github/macos-signing/smoke-test.py
+        run: |
+          python3 .github/macos-signing/ci-identity-preflight.py --signing-root .github/macos-signing --workdir "$RUNNER_TEMP" --report "$RUNNER_TEMP/poolai-signing-preflight.json"
+          python3 .github/macos-signing/smoke-test.py
   build:
     if: ${{ !inputs.signing-check-only }}
     # GitHub checks permissions even for the reusable workflow?s skipped publish jobs.

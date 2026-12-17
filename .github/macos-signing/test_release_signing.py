@@ -1,4 +1,5 @@
 import base64
+import binascii
 import importlib.util
 import os
 from pathlib import Path
@@ -14,68 +15,56 @@ SPEC.loader.exec_module(SIGNER)
 
 
 class ReleaseSigningTest(unittest.TestCase):
-    def exercise(self, hosted=True, fail_sign=False, trust=None):
-        calls = []
+    def exercise(self, fail=False, encoded=None):
+        calls, paths = [], []
         def execute(args, **kwargs):
             args = list(map(str, args))
             calls.append(args)
-            if 'import' in args and str(SIGNER.signer) in args:
-                kc = Path(args[args.index('--keychain') + 1])
-                Path(str(kc) + '.poolai-owned').touch()
-            if fail_sign and str(SIGNER.app_signer) in args:
-                raise subprocess.CalledProcessError(1, ['codesign'])
+            self.assertNotIn('POOLAIDESK_MAC_SIGNING_P12', os.environ)
+            self.assertNotIn('POOLAIDESK_MAC_SIGNING_PASSWORD', os.environ)
+            if '--p12' in args:
+                p12 = Path(args[args.index('--p12') + 1])
+                password = Path(args[args.index('--p12-password-file') + 1])
+                paths.extend([p12, password])
+                self.assertEqual(p12.read_bytes(), b'fixture')
+                self.assertEqual(password.read_text(), 'fixture-password')
+                self.assertEqual(p12.parent, password.parent)
+                if fail:
+                    raise subprocess.CalledProcessError(1, ['fixture-signer'])
             return subprocess.CompletedProcess(args, 0)
-        env = {'POOLAIDESK_MAC_SIGNING_P12': base64.b64encode(b'fixture').decode(),
-               'POOLAIDESK_MAC_SIGNING_PASSWORD': 'fixture',
-               'GITHUB_ACTIONS': 'true' if hosted else 'false',
-               'RUNNER_ENVIRONMENT': 'github-hosted', 'RUNNER_OS': 'macOS',
-               'GITHUB_REPOSITORY': 'WangSiangCun/rustdesk-custom'}
+        env = {'POOLAIDESK_MAC_SIGNING_P12': encoded or base64.b64encode(b'fixture').decode(),
+               'POOLAIDESK_MAC_SIGNING_PASSWORD': 'fixture-password'}
         with tempfile.TemporaryDirectory() as folder:
             app = Path(folder) / 'Fixture.app'
             app.mkdir()
-            with (
-                patch.dict(os.environ, env, clear=True),
-                patch.object(sys, 'argv', ['sign-release.py', str(app)]),
-                patch.object(SIGNER.subprocess, 'run', side_effect=execute),
-                patch.object(SIGNER.subprocess, 'check_output', side_effect=['0 valid identities', SIGNER.CERTIFICATE_SHA1]),
-                patch.object(SIGNER, 'user_trust', side_effect=trust or [{}, {}]),
-            ):
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(sys, 'argv', ['sign-release.py', str(app)]),
+                  patch.object(SIGNER.subprocess, 'run', side_effect=execute)):
                 try:
                     SIGNER.main()
-                    result = None
-                except (RuntimeError, subprocess.CalledProcessError) as error:
-                    result = error
-        return calls, result
+                    error = None
+                except (subprocess.CalledProcessError, binascii.Error) as caught:
+                    error = caught
+        self.assertTrue(all(not p.exists() for p in paths))
+        self.assertFalse(any('/usr/bin/security' in c for c in calls))
+        return calls, error
 
-    def test_personal_mac_never_changes_trust(self):
-        calls, error = self.exercise(hosted=False)
-        self.assertIsInstance(error, RuntimeError)
-        self.assertFalse(any('add-trusted-cert' in x for x in calls))
-        self.assertTrue(any('cleanup' in x for x in calls))
-
-    def test_hosted_worker_restores_owned_trust_and_keychain(self):
+    def test_memory_signer_receives_private_files_not_environment(self):
         calls, error = self.exercise()
         self.assertIsNone(error)
-        self.assertEqual(sum('add-trusted-cert' in x for x in calls), 1)
-        self.assertEqual(sum('remove-trusted-cert' in x for x in calls), 1)
-        self.assertTrue(any('cleanup' in x for x in calls))
+        self.assertEqual(len(calls), 2)
+        self.assertIn('--p12-password-file', calls[0])
+        self.assertIn('verify', calls[1])
 
-    def test_signing_failure_still_restores_both(self):
-        calls, error = self.exercise(fail_sign=True)
+    def test_failed_signing_removes_private_files_and_skips_promotion(self):
+        calls, error = self.exercise(fail=True)
         self.assertIsInstance(error, subprocess.CalledProcessError)
-        self.assertTrue(any('remove-trusted-cert' in x for x in calls))
-        self.assertTrue(any('cleanup' in x for x in calls))
+        self.assertEqual(len(calls), 1)
 
-    def test_existing_trust_is_not_overwritten(self):
-        calls, error = self.exercise(trust=[{SIGNER.CERTIFICATE_SHA1: {}}])
-        self.assertIsInstance(error, RuntimeError)
-        self.assertFalse(any('add-trusted-cert' in x for x in calls))
-        self.assertTrue(any('cleanup' in x for x in calls))
-
-    def test_restore_drift_fails_after_keychain_cleanup(self):
-        calls, error = self.exercise(trust=[{}, {'unexpected': {}}])
-        self.assertIsInstance(error, RuntimeError)
-        self.assertTrue(any('cleanup' in x for x in calls))
+    def test_invalid_secret_encoding_never_reaches_signer(self):
+        calls, error = self.exercise(encoded='not-base64!')
+        self.assertIsInstance(error, binascii.Error)
+        self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 """Exercise the release signer on disposable applications before compiling the app."""
 from pathlib import Path
 import os
+import hashlib
 import plistlib
 import re
 import shutil
@@ -23,8 +24,12 @@ def command(args, success=True):
 
 
 def settings():
-    return tuple(command(['/usr/bin/security', *args]) for args in (
-        ['list-keychains', '-d', 'user'], ['default-keychain', '-d', 'user']))
+    result = []
+    for args in (['list-keychains', '-d', 'user'], ['default-keychain', '-d', 'user'],
+                 ['dump-trust-settings'], ['dump-trust-settings', '-d'], ['dump-trust-settings', '-s']):
+        probe = subprocess.run(['/usr/bin/security', *args], capture_output=True)
+        result.append((probe.returncode, hashlib.sha256(probe.stdout + probe.stderr).hexdigest()))
+    return tuple(result)
 
 
 def main():
