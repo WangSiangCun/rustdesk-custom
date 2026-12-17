@@ -283,13 +283,17 @@ Future<bool?> deskDialog() async {
 
 class DeskDirectory extends StatelessWidget {
   final ValueChanged<String> onConnect;
-  const DeskDirectory({super.key, required this.onConnect});
+  final Map<String, String> knownPlatforms;
+  const DeskDirectory({super.key, required this.onConnect, this.knownPlatforms = const {}});
 
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<int>(
       valueListenable: _changes,
       builder: (context, _, __) => DeskDevices(
-          devices: _session.devices,
+          devices: _session.devices?.map((d) => <String, dynamic>{
+              ...d,
+              'platform': knownPlatforms[d['remote_id']],
+            }).toList(),
           busy: _session.busy,
           truncated: _session.truncated,
           error: _session.error,
@@ -380,25 +384,30 @@ class PoolAIDeskAccount extends StatelessWidget {
                             ]),
                             for (final d
                                 in s.devices ?? const <Map<String, dynamic>>[])
-                              ListTile(
-                                  contentPadding: EdgeInsets.zero,
-                                  leading: Icon(d['current'] == true
-                                      ? Icons.person_pin_rounded
-                                      : Icons.devices),
-                                  title: Text(d['current'] == true
-                                      ? "本机 · ${d['name']}"
-                                      : d['name']),
-                                  subtitle: SelectableText(d['remote_id']),
-                                  trailing: Text(
-                                      d['incoming'] == true ? '允许互联' : '已授权')),
+                              Builder(builder: (_) {
+                                    final label = deskDeviceLabel(d);
+                                    return ListTile(
+                                      contentPadding: EdgeInsets.zero,
+                                      leading: Icon(label.icon),
+                                      title: Text(d['current'] == true
+                                          ? '本机 · ${label.title}'
+                                          : label.title),
+                                      subtitle: SelectableText([
+                                        if (label.title != label.system) label.system,
+                                        d['remote_id'],
+                                      ].join(' · ')),
+                                      trailing: Text(d['incoming'] == true
+                                          ? '同账号免确认' : '需接受'),
+                                    );
+                                  }),
                             if (s.truncated) const Text('仅显示最近授权的 64 台设备'),
                             if (isDesktop)
                               SwitchListTile.adaptive(
                                   contentPadding: EdgeInsets.zero,
                                   value: s.incoming,
-                                  title: const Text('允许同账号设备免密连接本机'),
+                                  title: const Text('允许同账号设备免确认连接本机'),
                                   subtitle:
-                                      const Text('开启需重新授权，仍受本机权限和二次验证保护。'),
+                                      const Text('在这台被控设备上完成一次浏览器授权。同账号设备验证通过后，连接时无需点接受。关闭后恢复逐次确认。'),
                                   onChanged: s.busy
                                       ? null
                                       : (v) => s.run(v

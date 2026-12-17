@@ -160,7 +160,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
     widget.onSvcStatusChanged?.call();
     return Text(
       _svcStopped.value
-          ? translate("Service is not running")
+          ? (isPoolDesk ? '本机已停止接收远控' : translate("Service is not running"))
           : stateGlobal.svcStatus.value == SvcStatus.connecting
               ? translate("connecting_status")
               : stateGlobal.svcStatus.value == SvcStatus.notReady
@@ -311,10 +311,19 @@ class _ConnectionPageState extends State<ConnectionPage>
   Widget build(BuildContext context) {
     final isOutgoingOnly = bind.isOutgoingOnly();
     if (isPoolDesk) {
-      return Column(children: [
+      final workspace = Column(children: [
         Expanded(child: DeskWorkspace(
           account: const DeskAccountButton(),
-          directory: DeskDirectory(onConnect: (id) => connect(context, id)),
+          directory: ListenableBuilder(
+              listenable: gFFI.recentPeersModel,
+              builder: (context, _) => DeskDirectory(
+                knownPlatforms: {
+                  for (final peer in gFFI.recentPeersModel.peers)
+                    if (peer.platform.isNotEmpty) peer.id: peer.platform,
+                },
+                onConnect: (id) => connect(context, id),
+              ),
+            ),
           recent: RecentPeersView(),
           favorites: FavoritePeersView(),
           showRemoteId: _showRemoteId,
@@ -326,6 +335,19 @@ class _ConnectionPageState extends State<ConnectionPage>
         if (!isOutgoingOnly) const Divider(height: 1),
         if (!isOutgoingOnly) const OnlineStatusWidget(),
       ]);
+      if (isOutgoingOnly) return workspace;
+      final stopped = Get.find<RxBool>(tag: 'stop-service');
+      return Obx(() => stopped.value
+          ? DeskServicePrompt(
+              account: const DeskAccountButton(),
+              onStart: () async {
+                await start_service(true);
+                if (await mainGetBoolOption(kOptionStopService)) {
+                  throw StateError('Service is still stopped');
+                }
+              },
+            )
+          : workspace);
     }
     return Column(
       children: [

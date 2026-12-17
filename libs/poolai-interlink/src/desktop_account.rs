@@ -89,7 +89,15 @@ impl DesktopAccount {
             // Switching accounts must first revoke the old device session.
             return Err(Error::Denied);
         }
-        let enrollment = Enrollment::new(remote_id, "PoolAIDesk".to_owned(), false)?;
+        let name = match std::env::consts::OS {
+            "windows" => "PoolAIDesk · Windows",
+            "macos" => "PoolAIDesk · macOS",
+            "linux" => "PoolAIDesk · Linux",
+            "android" => "PoolAIDesk · Android",
+            "ios" => "PoolAIDesk · iOS",
+            _ => "PoolAIDesk",
+        };
+        let enrollment = Enrollment::new(remote_id, name.to_owned(), false)?;
         self.start(cloud, enrollment, None).await
     }
 

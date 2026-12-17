@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 enum DeskAccess {
@@ -215,6 +216,83 @@ class _DeskWorkspaceState extends State<DeskWorkspace> {
   }
 }
 
+({String title, String system, IconData icon}) deskDeviceLabel(
+    Map<String, dynamic> device,
+    {String? knownPlatform}) {
+  final name = (device['name'] ?? '').toString().trim();
+  const prefix = 'PoolAIDesk · ';
+  final tagged = name.startsWith(prefix) ? name.substring(prefix.length) : '';
+  final raw = device['current'] == true
+      ? defaultTargetPlatform.name
+      : tagged.isNotEmpty
+          ? tagged
+          : knownPlatform ?? '';
+  final (system, icon) = switch (raw.toLowerCase()) {
+    'windows' => ('Windows', Icons.window_outlined),
+    'macos' || 'mac os' || 'mac os x' => ('macOS', Icons.desktop_mac_outlined),
+    'linux' => ('Linux', Icons.computer_outlined),
+    'android' => ('Android', Icons.android),
+    'ios' => ('iOS', Icons.phone_iphone),
+    _ => ('系统未知', Icons.devices_outlined),
+  };
+  final generic = name.isEmpty ||
+      name == 'PoolAIDesk' ||
+      (tagged.isNotEmpty && system != '系统未知');
+  return (title: generic ? system : name, system: system, icon: icon);
+}
+
+class DeskServicePrompt extends StatefulWidget {
+  final Future<void> Function() onStart;
+  final Widget account;
+  const DeskServicePrompt(
+      {super.key, required this.onStart, required this.account});
+
+  @override
+  State<DeskServicePrompt> createState() => _DeskServicePromptState();
+}
+
+class _DeskServicePromptState extends State<DeskServicePrompt> {
+  bool starting = false;
+  bool failed = false;
+
+  Future<void> _start() async {
+    if (starting) return;
+    setState(() {
+      starting = true;
+      failed = false;
+    });
+    try {
+      await widget.onStart().timeout(const Duration(seconds: 15));
+    } catch (_) {
+      if (mounted) failed = true;
+    } finally {
+      if (mounted) setState(() => starting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Icon(Icons.desktop_access_disabled_outlined,
+                size: 36, color: Theme.of(context).colorScheme.primary),
+            const SizedBox(height: 16),
+            Text('本机远控服务已停止', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 8),
+            const Text('启动后，本机才能接收连接请求。', textAlign: TextAlign.center),
+            const SizedBox(height: 16),
+            FilledButton(
+                onPressed: starting ? null : _start,
+                child: Text(starting ? '正在启动…' : '启动服务')),
+            if (failed) const Text('未能启动，请检查系统授权后重试。'),
+            const SizedBox(height: 12),
+            widget.account,
+          ]),
+        ),
+      );
+}
+
 class DeskDevices extends StatelessWidget {
   final List<Map<String, dynamic>>? devices;
   final bool busy, truncated;
@@ -257,7 +335,8 @@ class DeskDevices extends StatelessWidget {
                     final d = rows[index];
                     final current = d['current'] == true;
                     final id = (d['remote_id'] ?? '').toString().trim();
-                    final name = (d['name'] ?? '').toString().trim();
+                    final label = deskDeviceLabel(d,
+                        knownPlatform: d['platform'] as String?);
                     return Material(
                         color: scheme.surface,
                         shape: RoundedRectangleBorder(
@@ -268,18 +347,14 @@ class DeskDevices extends StatelessWidget {
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 14, vertical: 13),
                             child: Row(children: [
-                              Icon(
-                                  current
-                                      ? Icons.desktop_mac_outlined
-                                      : Icons.devices_outlined,
-                                  color: scheme.primary),
+                              Icon(label.icon, color: scheme.primary),
                               const SizedBox(width: 12),
                               Expanded(
                                   child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
-                                    Text(name.isEmpty ? '未命名设备' : name,
+                                    Text(label.title,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
@@ -287,11 +362,13 @@ class DeskDevices extends StatelessWidget {
                                     const SizedBox(height: 4),
                                     Text(
                                         [
+                                          if (label.title != label.system)
+                                            label.system,
                                           if (id.isNotEmpty) id,
                                           if (!current)
                                             d['incoming'] == true
-                                                ? '已开启互联'
-                                                : '常规验证'
+                                                ? '同账号免确认'
+                                                : '需对方接受'
                                         ].join('  ·  '),
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,

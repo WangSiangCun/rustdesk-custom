@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart'
+    show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common/widgets/poolai_workspace.dart';
@@ -110,5 +113,95 @@ void main() {
     await t.pump();
     expect(find.byType(TextField), findsNothing);
     expect(find.text('local'), findsOneWidget);
+  });
+  testWidgets(
+      'Device platforms stay distinct after refresh, without guessing old peers',
+      (t) async {
+    Future<void> show(String peerName) => t.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: SizedBox(
+                width: 355,
+                child: DeskDevices(
+                  devices: [
+                    {'name': 'PoolAIDesk', 'current': true, 'remote_id': '123'},
+                    {'name': peerName, 'remote_id': '456'},
+                    {
+                      'name': 'office',
+                      'remote_id': '789',
+                      'platform': 'windows'
+                    },
+                  ],
+                  busy: false,
+                  truncated: false,
+                  refresh: () {},
+                  onConnect: (_) {},
+                )))));
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    try {
+      await show('PoolAIDesk');
+      expect(find.textContaining('macOS'), findsOneWidget);
+      expect(find.textContaining('系统未知'), findsOneWidget);
+      expect(find.textContaining('Windows'), findsOneWidget);
+      expect(find.textContaining('office'), findsOneWidget);
+      for (final os in ['Linux', 'Android', 'iOS', 'Windows']) {
+        await show('PoolAIDesk · $os');
+        expect(find.textContaining('系统未知'), findsNothing);
+        expect(find.textContaining(os),
+            os == 'Windows' ? findsNWidgets(2) : findsOneWidget);
+        expect(find.text('连接'), findsNWidgets(2));
+      }
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+  testWidgets(
+      'Directory distinguishes opt-in from manual acceptance after refresh',
+      (t) async {
+    Future<void> show(bool enabled) => t.pumpWidget(MaterialApp(
+            home: Scaffold(
+                body: DeskDevices(
+          devices: [
+            {'name': 'Office', 'remote_id': '456', 'incoming': enabled}
+          ],
+          busy: false,
+          truncated: false,
+          refresh: () {},
+          onConnect: (_) {},
+        ))));
+    await show(false);
+    expect(find.textContaining('需对方接受'), findsOneWidget);
+    await show(true);
+    expect(find.textContaining('同账号免确认'), findsOneWidget);
+    expect(find.textContaining('需对方接受'), findsNothing);
+    await show(false);
+    expect(find.textContaining('同账号免确认'), findsNothing);
+    expect(find.textContaining('需对方接受'), findsOneWidget);
+  });
+  testWidgets(
+      'Stopped receiver keeps account controls and permits one explicit retry',
+      (t) async {
+    var attempts = 0;
+    final first = Completer<void>();
+    await t.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: DeskServicePrompt(
+      account: const Text('管理账号'),
+      onStart: () async {
+        if (++attempts == 1) await first.future;
+      },
+    ))));
+    expect(attempts, 0);
+    expect(find.text('管理账号'), findsOneWidget);
+    await t.tap(find.text('启动服务'));
+    await t.pump();
+    await t.tap(find.byType(FilledButton));
+    expect(attempts, 1);
+    first.completeError(StateError('denied'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('未能启动'), findsOneWidget);
+    await t.tap(find.text('启动服务'));
+    await t.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.textContaining('未能启动'), findsNothing);
   });
 }
