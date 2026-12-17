@@ -97,7 +97,12 @@ impl DesktopAccount {
             "ios" => "PoolAIDesk · iOS",
             _ => "PoolAIDesk",
         };
-        let enrollment = Enrollment::new(remote_id, name.to_owned(), false)?;
+        let incoming = cfg!(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux"
+        ));
+        let enrollment = Enrollment::new(remote_id, name.to_owned(), incoming)?;
         self.start(cloud, enrollment, None).await
     }
 
@@ -160,7 +165,7 @@ impl DesktopAccount {
             {
                 return Err(Error::Denied);
             }
-        } else if self.identity.is_some() || device.incoming {
+        } else if self.identity.is_some() {
             return Err(Error::Denied);
         }
         let identity = pending.enrollment.accept(device, at)?;
@@ -384,13 +389,13 @@ mod tests {
     use crate::{encode, hex};
     use sha2::{Digest, Sha256};
 
-    fn fixture() -> (DesktopAccount, Device) {
+    fn fixture(incoming: bool) -> (DesktopAccount, Device) {
         let e = Enrollment::from_parts(
             [8; 32],
             "v".repeat(43),
             "123456789".into(),
             "test".into(),
-            false,
+            incoming,
         )
         .unwrap();
         let public_key = e.request().public_key.clone();
@@ -405,7 +410,7 @@ mod tests {
             session: encode(&[8; 32]),
             revision: 1,
             expires: now().unwrap() + 2400,
-            incoming: false,
+            incoming,
         };
         let pending = Pending {
             id: "fixture".into(),
@@ -425,7 +430,7 @@ mod tests {
 
     #[test]
     fn approval_is_one_time_and_ui_excludes_session_and_proof() {
-        let (mut account, device) = fixture();
+        let (mut account, device) = fixture(false);
         let status = account.accept(device.clone()).unwrap();
         assert!(status.logged_in && !status.incoming);
         assert_eq!(status.account_name, "fixture@example.test");
@@ -437,21 +442,36 @@ mod tests {
     }
 
     #[test]
+    fn initial_login_can_authorize_same_account_access_once() {
+        let (mut account, device) = fixture(true);
+        assert!(account.accept(device.clone()).unwrap().incoming);
+        assert!(account.offer([2; 32]).is_ok());
+        assert!(matches!(account.accept(device), Err(Error::Expired)));
+        account.block_incoming();
+        assert!(matches!(account.offer([2; 32]), Err(Error::Denied)));
+
+        let (mut account, mut device) = fixture(true);
+        device.incoming = false;
+        assert!(matches!(account.accept(device), Err(Error::Denied)));
+        assert!(account.identity.is_none());
+    }
+
+    #[test]
     fn cancelled_expired_or_tampered_approvals_cannot_login() {
-        let (mut account, device) = fixture();
+        let (mut account, device) = fixture(false);
         account.cancel();
         assert!(matches!(account.accept(device), Err(Error::Expired)));
-        let (mut account, device) = fixture();
+        let (mut account, device) = fixture(false);
         account.pending.as_mut().unwrap().expires = Instant::now();
         assert!(matches!(account.accept(device), Err(Error::Expired)));
-        let (mut account, mut device) = fixture();
+        let (mut account, mut device) = fixture(false);
         device.incoming = true;
         assert!(matches!(account.accept(device), Err(Error::Denied)));
         assert!(account.identity.is_none());
     }
 
     fn reapproval_fixture() -> (DesktopAccount, Device, Device) {
-        let (mut account, signed_in) = fixture();
+        let (mut account, signed_in) = fixture(false);
         account.accept(signed_in.clone()).unwrap();
         let old = account.identity.as_ref().unwrap();
         let request = old.reapprove_incoming().unwrap();

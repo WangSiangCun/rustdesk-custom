@@ -35,6 +35,7 @@ plutil -replace CFBundleIdentifier -string chat.poolai.desk "$plist"
 plutil -replace CFBundleURLTypes.0.CFBundleURLName -string chat.poolai.desk "$plist"
 plutil -replace CFBundleURLTypes.0.CFBundleURLSchemes.0 -string poolaidesk "$plist"
 bash .github/scripts/sign-macos-app.sh "$app" - "$entitlements"
+python3 .github/macos-signing/sign-release.py "$app"
 
 ln -s /Applications "$work/stage/Applications"
 hdiutil create -quiet -volname PoolAIDesk -srcfolder "$work/stage" -format UDZO "$dmg"
@@ -53,7 +54,8 @@ test "$(readlink "$work/mount/Applications")" = /Applications
 test "$(lipo -archs "$app/Contents/MacOS/PoolAIDesk")" = "$mach_arch"
 test "$(lipo -archs "$app/Contents/MacOS/service")" = "$mach_arch"
 codesign --verify --deep --strict --verbose=2 "$app"
+python3 .github/macos-signing/scripts/stable-signing.py verify --identifier chat.poolai.desk "$app"
 test "$("$app/Contents/MacOS/PoolAIDesk" --version)" = "$version"
 hdiutil detach "$work/mount" -quiet
 mounted=false
-printf 'Verified %s (%s, ad-hoc signed; not notarized)\n' "$dmg" "$mach_arch"
+printf 'Verified %s (%s, fixed self-signed identity; not notarized)\n' "$dmg" "$mach_arch"

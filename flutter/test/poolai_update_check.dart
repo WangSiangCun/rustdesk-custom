@@ -57,7 +57,7 @@ Future<void> main() async {
           }),
           200);
     assert(
-        request.url.toString() == 'https://poolai.online/downloads/$tag/$name');
+        request.url.toString() == 'https://poolai.site/downloads/$tag/$name');
     count++;
     return http.Response.bytes(content, 200);
   });
@@ -79,7 +79,7 @@ Future<void> main() async {
     var badRedirect = true;
     final backup = MockClient((req) async {
       switch (req.url.host) {
-        case 'poolai.online':
+        case 'poolai.site':
           throw const SocketException('offline');
         case 'api.github.com':
           if (req.url.path.endsWith('/releases/assets/735')) {

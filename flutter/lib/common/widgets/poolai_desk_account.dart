@@ -43,7 +43,8 @@ ThemeData deskTheme(ThemeData base) => base.copyWith(
         base.inputDecorationTheme.copyWith(fillColor: const Color(0xff1f2937)));
 const _updateKey = 'poolai-auto-update';
 String? _update, _build;
-bool _auto = true, _checking = false, _checkFailed = false;
+bool _auto = true, _checking = false, _downloading = false;
+String? _updateError;
 bool _opening = false;
 File? _ready;
 DeskPackage? _package;
@@ -63,6 +64,7 @@ Future<void> _loadInstalledVersion() async {
 Future<void> _check({bool manual = false}) async {
   if (_checking || _opening || (!manual && !_auto)) return;
   _checking = true;
+  _updateError = null;
   _changes.value++;
   final client = http.Client();
   _downloader = client;
@@ -74,16 +76,19 @@ Future<void> _check({bool manual = false}) async {
     _ready = null;
     _package = DeskPackage.select(build, catalog);
     if (_package != null && (_auto || manual)) {
+      _downloading = true;
       _changes.value++;
       _ready = await _package!.stage(client, await getTemporaryDirectory());
     }
-    _checkFailed = false;
   } catch (_) {
-    _checkFailed = manual || _auto;
+    if (manual || _auto) {
+      _updateError = _downloading ? '下载或校验失败，请重试' : '检查更新失败，请重试';
+    }
   } finally {
     client.close();
     _downloader = null;
     _checking = false;
+    _downloading = false;
     _changes.value++;
   }
 }
@@ -93,14 +98,14 @@ Future<void> _toggleUpdate(bool value) async {
     await bind.mainSetLocalOption(key: _updateKey, value: value ? 'Y' : 'N');
     _auto = value;
     if (!value) {
-      _checkFailed = false;
+      _updateError = null;
       _downloader?.close();
       if (_build == null) unawaited(_loadInstalledVersion());
     }
     _changes.value++;
     if (value) await _check();
   } catch (_) {
-    _checkFailed = true;
+    _updateError = '自动更新设置保存失败，请重试';
     _changes.value++;
   }
 }
@@ -132,9 +137,9 @@ Future<void> _showUpdate() async {
     } else {
       throw const FormatException();
     }
-    _checkFailed = false;
+    _updateError = null;
   } catch (_) {
-    _checkFailed = true;
+    _updateError = _ready == null ? '安装包校验失败，请重新下载' : '打开安装包失败，请重试';
   } finally {
     _opening = false;
     _changes.value++;
@@ -308,15 +313,18 @@ class DeskAccountButton extends StatelessWidget {
       valueListenable: _changes,
       builder: (context, _, __) => TextButton.icon(
           onPressed: deskDialog,
-          icon: const Icon(Icons.devices_rounded, color: _mint, size: 19),
+          icon: Tooltip(
+              message: _update == null ? '我的设备' : '发现新版本 v$_update',
+              child: Badge(
+                  isLabelVisible: _update != null,
+                  backgroundColor: Colors.redAccent,
+                  child: const Icon(Icons.devices_rounded, color: _mint, size: 19))),
           style: TextButton.styleFrom(
               backgroundColor: _panel, foregroundColor: Colors.white),
           label: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: isDesktop ? 270 : 112),
               child: Text(
-                  _update != null
-                      ? '新版 $_update · 我的设备'
-                      : _session.account ?? '我的设备',
+                  _session.account ?? '我的设备',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis))));
 }
@@ -369,7 +377,7 @@ class PoolAIDeskAccount extends StatelessWidget {
                                   fontSize: 21,
                                   fontWeight: FontWeight.w600,
                                   color: Colors.white)),
-                          if (!signed) const Text('使用中转站账号，在浏览器中确认本机登录。'),
+                          if (!signed) const Text('使用中转站账号登录。电脑默认开启同账号免确认互联，请在浏览器中确认本机授权。'),
                           if (signed) ...[
                             const SizedBox(height: 12),
                             Row(children: [
@@ -407,7 +415,7 @@ class PoolAIDeskAccount extends StatelessWidget {
                                   value: s.incoming,
                                   title: const Text('允许同账号设备免确认连接本机'),
                                   subtitle:
-                                      const Text('在这台被控设备上完成一次浏览器授权。同账号设备验证通过后，连接时无需点接受。关闭后恢复逐次确认。'),
+                                      const Text('电脑首次登录时默认申请开启，同账号设备验证通过后免密码、免点接受。可随时关闭；重新开启需确认授权。'),
                                   onChanged: s.busy
                                       ? null
                                       : (v) => s.run(v
@@ -464,10 +472,17 @@ class PoolAIDeskAccount extends StatelessWidget {
                               contentPadding: EdgeInsets.zero,
                               title: const Text('自动更新'),
                               subtitle: Text(Platform.isIOS
-                                  ? '自动检查 App Store 版本'
+                                  ? '自动检查并提醒；iOS 安装包需自行签名安装'
                                   : '自动检查并下载，安装前由你确认'),
                               value: _auto,
                               onChanged: _toggleUpdate),
+                          Text('当前版本 v${_build ?? "—"}'),
+                          if (_update != null)
+                            Text('发现新版本 v$_update',
+                                style: const TextStyle(color: _mint)),
+                          if (_updateError != null)
+                            Text(_updateError!,
+                                style: const TextStyle(color: Color(0xffffb8ad))),
                           TextButton(
                               onPressed: _checking || _opening
                                   ? null
@@ -477,18 +492,18 @@ class PoolAIDeskAccount extends StatelessWidget {
                               child: Text(_opening
                                   ? '正在打开安装包…'
                                   : _checking
-                                      ? (_update == null
-                                          ? '正在检查更新…'
-                                          : '正在核验并下载 $_update…')
+                                      ? (_downloading
+                                          ? '正在下载并校验 $_update…'
+                                          : '正在检查更新…')
                                       : _ready != null
-                                          ? '$_update 已就绪 · ${_checkFailed ? "打开失败，重试" : "打开安装包"}'
-                                          : _checkFailed
-                                              ? '${_build == null ? '' : 'v$_build · '}更新失败，重试'
-                                              : 'v${_build ?? "—"} · 检查更新')),
+                                          ? '打开安装包（需确认安装）'
+                                          : _updateError != null
+                                              ? '重试更新'
+                                              : '检查更新')),
                           if (_update != null && _ready == null && !_checking)
                             TextButton(
                                 onPressed: () => launchUrl(
-                                    Uri.https('poolai.online', '/releases/'),
+                                    Uri.https('poolai.site', '/releases/'),
                                     mode: LaunchMode.externalApplication),
                                 child: Text('查看版本 $_update'))
                         ]))));
