@@ -51,8 +51,18 @@ pipeline {
                 sh 'python3 -m unittest discover -s deploy/jenkins -p test_hosted_build.py > mock-build.log'
                 script {
                     def failed = []
-                    if (sh(script: 'bash deploy/jenkins/prepare_host.sh check', returnStatus: true) != 0) {
-                        failed.add('release tools')
+                    env.DESK_TOOLS = sh(script: 'printf %s "$HOME/.cache/poolaidesk-ci/flutter-3.24.5"', returnStdout: true).trim()
+                    env.DESK_NODE = env.NODE_NAME
+                    env.ANDROID_BUILD_TOOLS = sh(script: 'printf %s "${ANDROID_BUILD_TOOLS:-${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}/build-tools/36.0.0}"', returnStdout: true).trim()
+                    env.FLUTTER_SUPPRESS_ANALYTICS = 'true'
+                    env.CI = 'true'
+                    if (sh(script: 'bash deploy/jenkins/prepare_host.sh bootstrap', returnStatus: true) != 0) {
+                        failed.add('SDK bootstrap')
+                    }
+                    withEnv(["PATH+DESK=${env.DESK_TOOLS}/flutter/bin"]) {
+                        if (sh(script: 'bash deploy/jenkins/prepare_host.sh check', returnStatus: true) != 0) {
+                            failed.add('release tools')
+                        }
                     }
                     def checks = [
                         'poolaidesk-github-release': string(credentialsId: 'poolaidesk-github-release', variable: 'CHECK_TEXT'),
@@ -125,12 +135,19 @@ pipeline {
                 sh 'git fetch --tags origin refs/heads/main && test "$(git rev-parse FETCH_HEAD)" = "$RELEASE_SHA" && git checkout --detach "$RELEASE_SHA"'
                 unstash 'control'
                 unstash 'receipt'
-                sh 'bash deploy/jenkins/prepare_host.sh check'
+                script {
+                    if (env.NODE_NAME != env.DESK_NODE) { error('Release node changed') }
+                }
+                withEnv(["PATH+DESK=${env.DESK_TOOLS}/flutter/bin"]) {
+                    sh 'bash deploy/jenkins/prepare_host.sh check'
+                }
                 withCredentials([string(credentialsId: 'poolaidesk-github-release', variable: 'DESK_RELEASE_TOKEN')]) {
                     sh 'set +x; python3 deploy/jenkins/hosted_build.py collect'
                 }
                 archiveArtifacts artifacts: 'dist/provenance.json', fingerprint: true
-                sh 'bash deploy/jenkins/prepare_host.sh package'
+                withEnv(["PATH+DESK=${env.DESK_TOOLS}/flutter/bin"]) {
+                    sh 'bash deploy/jenkins/prepare_host.sh package'
+                }
                 withCredentials([file(credentialsId: 'poolaidesk-android-keystore', variable: 'DESK_STORE'),
                                  string(credentialsId: 'poolaidesk-android-store-password', variable: 'STORE_PASSWORD'),
                                  string(credentialsId: 'poolaidesk-android-key-password', variable: 'KEY_PASSWORD')]) {
@@ -139,7 +156,9 @@ pipeline {
                 sh 'python3 deploy/jenkins/release.py dist $DESK_VERSION $DESK_CODE'
                 sh 'python3 deploy/jenkins/check_packages.py dist'
                 sh 'python3 deploy/jenkins/gate.py dist'
-                sh 'cd flutter && flutter pub get --enforce-lockfile && dart --enable-asserts --packages=.dart_tool/package_config.json ../deploy/jenkins/upgrade.dart "${PRIOR_TAG#poolai-v}" ../dist/poolai-release.json'
+                withEnv(["PATH+DESK=${env.DESK_TOOLS}/flutter/bin"]) {
+                    sh 'cd flutter && flutter pub get --enforce-lockfile && dart --enable-asserts --packages=.dart_tool/package_config.json ../deploy/jenkins/upgrade.dart "${PRIOR_TAG#poolai-v}" ../dist/poolai-release.json'
+                }
                 stash name: 'manifest', includes: 'dist/poolai-release.json'
                 archiveArtifacts artifacts: 'dist/poolai-release.json,dist/*.revision', fingerprint: true
                 withCredentials([string(credentialsId: 'poolaidesk-github-release', variable: 'DESK_RELEASE_TOKEN')]) {
