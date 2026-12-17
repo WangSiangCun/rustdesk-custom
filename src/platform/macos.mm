@@ -31,7 +31,7 @@ extern "C" bool IsCanScreenRecording(bool prompt) {
     #else
     bool res = CGPreflightScreenCaptureAccess();
     if (!res && prompt) {
-        CGRequestScreenCaptureAccess();
+        return CGRequestScreenCaptureAccess() || CGPreflightScreenCaptureAccess();
     }
     return res;
     #endif
@@ -46,7 +46,6 @@ extern "C" bool InputMonitoringAuthStatus(bool prompt) {
     #else
     if (floor(NSAppKitVersionNumber) >= NSAppKitVersionNumber10_15) {
         IOHIDAccessType theType = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
-        NSLog(@"IOHIDCheckAccess = %d, kIOHIDAccessTypeGranted = %d", theType, kIOHIDAccessTypeGranted);
         switch (theType) {
             case kIOHIDAccessTypeGranted:
                 return true;

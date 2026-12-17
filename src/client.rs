@@ -367,6 +367,22 @@ fn tcp_punch_allowed() -> bool {
             || crate::get_webrtc_enabled())
 }
 
+fn direct_wait_ms(original_ms: u64, has_relay: bool, poolai: bool) -> u64 {
+    if poolai && has_relay {
+        original_ms.min(4_000)
+    } else {
+        original_ms
+    }
+}
+
+#[test]
+fn slow_punch_only_shortens_wait_with_a_poolai_relay() {
+    assert_eq!(direct_wait_ms(83_000, true, true), 4_000);
+    assert_eq!(direct_wait_ms(1_000, true, true), 1_000);
+    assert_eq!(direct_wait_ms(83_000, false, true), 83_000);
+    assert_eq!(direct_wait_ms(83_000, true, false), 83_000);
+}
+
 impl Client {
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
 
@@ -1460,6 +1476,8 @@ impl Client {
                 connect_timeout = MIN;
             }
         }
+        let poolai = crate::get_builtin_option("poolai-product-name") == "PoolAIDesk";
+        connect_timeout = direct_wait_ms(connect_timeout, !relay_server.is_empty(), poolai);
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
@@ -1508,7 +1526,11 @@ impl Client {
                 // so a viable P2P path is not abandoned before it can complete; TCP/UDP keep the
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
-                let webrtc_timeout = connect_timeout.max(Self::relay_fallback_delay_ms());
+                let webrtc_timeout = direct_wait_ms(
+                    connect_timeout.max(Self::relay_fallback_delay_ms()),
+                    !relay_server.is_empty(),
+                    poolai,
+                );
                 async move {
                     raced.wait_connected(webrtc_timeout).await?;
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
@@ -4846,10 +4868,15 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
-    let msg_out = lc
+    let mut msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let hash = lc.read().unwrap().hash.clone();
+        crate::poolai_desk_account::attach_claim(&mut msg_out, &hash, peer).await;
+    }
     let msg_out = trust.login(msg_out).await?;
     peer.send(&msg_out).await
 }

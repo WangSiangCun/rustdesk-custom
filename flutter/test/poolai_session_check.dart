@@ -1,0 +1,115 @@
+import 'package:flutter_hbb/common/widgets/poolai_session.dart';
+
+Future<void> main() async {
+  final responses = <String, Map<String, dynamic>>{
+    'current': {'state': 'signed_out'},
+    'logout': {'state': 'signed_out'}
+  };
+  final session = DeskSession((action) async => responses[action]!,
+      (_) => throw StateError('no browser expected'), () {});
+  await session.run('current');
+  assert(session.initialized && session.account == null);
+  responses['begin'] = {
+    'state': 'approval',
+    'approval': {
+      'authorization_url': 'https://example.com/desk/authorize',
+      'public_key': 'ref'
+    }
+  };
+  await session.run('begin');
+  assert(session.error != null && session.pendingKey == null);
+  responses['current'] = {
+    'state': 'signed_in',
+    'status': {
+      'account_name': 'test',
+      'logged_in': true,
+      'expires': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 60,
+      'incoming': true
+    }
+  };
+  await session.run('current');
+  assert(session.account == 'test' &&
+      session.devices == null &&
+      session.error != null);
+  responses['devices'] = {
+    'state': 'directory',
+    'directory': {
+      'devices': [
+        {'name': 'Desk', 'current': true}
+      ],
+      'truncated': false
+    }
+  };
+  await session.run('current');
+  assert(session.error == null && session.devices!.single['name'] == 'Desk');
+  responses['current'] = {'state': 'error', 'reason': 'unavailable'};
+  await session.run('current');
+  assert(session.account == 'test' && session.error != null);
+  await session.run('logout');
+  assert(
+      session.devices == null && session.account == null && !session.incoming);
+  responses['current'] = {
+    'state': 'signed_in',
+    'status': {'account_name': 'expired', 'logged_in': true, 'expires': 1}
+  };
+  await session.run('current');
+  assert(session.account == null && session.devices == null && !session.busy);
+  responses['current'] = {
+    'state': 'signed_in',
+    'status': {
+      'account_name': 'restored',
+      'logged_in': true,
+      'expires': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 60
+    }
+  };
+  await session.run('current');
+  assert(session.account == 'restored');
+  responses['current'] = {'state': 'error', 'reason': 'denied'};
+  await session.run('current');
+  assert(session.account == null && session.devices == null);
+  final build = {'platform': 'macos', 'arch': 'aarch64', 'version': '1.5.6'};
+  Map release(String version, String platform, String arch,
+          [String channel = 'stable']) =>
+      {
+        'version': version,
+        'channel': channel,
+        'artifacts': [
+          {'platform': platform, 'arch': arch}
+        ]
+      };
+  final candidates = [
+    release('1.5.5', 'macos', 'aarch64'),
+    release('1.5.6', 'macos', 'aarch64'),
+    release('1.6.0', 'macos', 'x86_64'),
+    release('1.6.0', 'windows', 'aarch64'),
+    release('1.6.0', 'macos', 'aarch64', 'preview')
+  ];
+  final catalog = {'schema_version': 1, 'releases': candidates};
+  assert(newestDeskVersion(build, catalog) == null);
+  assert(
+      newestDeskVersion({...build, 'channel': 'preview'}, catalog) == '1.6.0');
+  final history = {
+    'schema_version': 1,
+    'releases': [
+      release('1.5.5-preview.macos.20261216', 'macos', 'aarch64', 'preview'),
+      release('broken', 'macos', 'aarch64', 'preview'),
+      release('1.5.7-preview.75', 'macos', 'aarch64', 'preview'),
+      release('1.5.8-preview.76', 'macos', 'aarch64'),
+    ]
+  };
+  assert(
+      newestDeskVersion({...build, 'channel': 'preview'}, history) == '1.5.7');
+  assert(newestDeskVersion(build, history) == null);
+  assert(newestDeskVersion(
+          {...build, 'channel': 'preview', 'version': '1.5.7'}, history) ==
+      null);
+  candidates.addAll([
+    release('1.5.10', 'macos', 'aarch64'),
+    release('1.5.9', 'macos', 'aarch64'),
+    release('1.5.7', 'android', 'universal')
+  ]);
+  assert(newestDeskVersion(build, catalog) == '1.5.10');
+  assert(
+      newestDeskVersion({...build, 'platform': 'android'}, catalog) == '1.5.7');
+  print('SESSION_DIRECTORY_LOGOUT_UPDATE_SELECTION_PASS');
+}

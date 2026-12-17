@@ -212,6 +212,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Always connect via relay", "强制走中继连接"),
         ("whitelist_tip", "只有白名单里的 IP 才能访问本机"),
         ("Login", "登录"),
+        ("Allow devices on my PoolAI account to connect without a password", "允许我的 PoolAI 账号设备免密码连接"),
+        ("Only this device accepts account connections. Local 2FA and permissions still apply.", "仅此设备接受账号互联，本机双重验证和权限设置仍然生效。"),
         ("Verify", "验证"),
         ("Remember me", "记住我"),
         ("Trust this device", "信任此设备"),

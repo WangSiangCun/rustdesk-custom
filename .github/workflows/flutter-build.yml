@@ -3,6 +3,12 @@ name: Build the flutter version of the RustDesk
 on:
   workflow_call:
     inputs:
+      poolai-ios:
+        type: boolean
+        default: false
+      poolai-mobile:
+        type: boolean
+        default: false
       poolai-candidate:
         type: boolean
         default: false
@@ -69,7 +75,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
-  VERSION: "1.5.5"
+  VERSION: "1.5.9"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
@@ -168,6 +174,7 @@ jobs:
       use-cache: ${{ !inputs.upload-artifact }}
 
   build-RustDeskTempTopMostWindow:
+    if: ${{ !inputs.poolai-mobile }}
     permissions:
       contents: read
     needs: [validate-update-metadata-keys]
@@ -192,6 +199,7 @@ jobs:
       target_version: Windows10
 
   build-for-windows-flutter:
+    if: ${{ !inputs.poolai-mobile }}
     permissions:
       contents: read
     name: ${{ matrix.job.target }}
@@ -210,16 +218,6 @@ jobs:
               flutter-arch: x64,
               vcpkg-triplet: x64-windows-static,
               build-args: "--vram",
-            }
-          - {
-              target: aarch64-pc-windows-msvc,
-              os: windows-11-arm,
-              arch: aarch64,
-              flutter-arch: arm64,
-              vcpkg-triplet: arm64-windows-static,
-              # vram is x86/x64-only (NVENC needs CUDA, Intel MediaSDK needs __rdtsc);
-              # no NV/Intel/AMD hardware exists on Windows-on-ARM, so vram stays disabled here.
-              build-args: "",
             }
     steps:
       - name: Export GitHub Actions cache environment variables
@@ -904,7 +902,7 @@ jobs:
             ./SignOutput/rustdesk-*.exe
 
   build-rustdesk-ios:
-    if: ${{ !inputs.poolai-candidate && (inputs.upload-artifact) }}
+    if: ${{ (!inputs.poolai-candidate || inputs.poolai-ios) && inputs.upload-artifact }}
     name: build rustdesk ios ipa
     runs-on: ${{ matrix.job.os }}
     needs: [generate-bridge]
@@ -935,6 +933,10 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+
+      - name: Configure PoolAIDesk iOS identity
+        if: inputs.poolai-ios
+        run: python3 .github/scripts/poolai-ios.py --prepare
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -976,7 +978,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
-          toolchain: ${{ env.RUST_VERSION }}
+          toolchain: ${{ inputs.poolai-ios && env.MAC_RUST_VERSION || env.RUST_VERSION }}
           targets: ${{ matrix.job.target }}
           components: "rustfmt"
 
@@ -992,6 +994,7 @@ jobs:
           cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
           
       - name: Upload liblibrustdesk.a Artifacts
+        if: ${{ !inputs.poolai-ios }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: liblibrustdesk.a
@@ -1026,7 +1029,26 @@ jobs:
       #       flutter/build/ios/ipa/*.ipa
 
 
+      - name: Verify and archive unsigned PoolAIDesk iOS candidate
+        if: inputs.poolai-ios
+        run: |
+          set -euo pipefail
+          cd flutter/build/ios/archive
+          test -d Runner.xcarchive/Products/Applications/Runner.app
+          python3 "$GITHUB_WORKSPACE/.github/scripts/poolai-ios.py" --verify Runner.xcarchive/Products/Applications/Runner.app
+          ditto -c -k --keepParent Runner.xcarchive PoolAIDesk-ios-unsigned.xcarchive.zip
+
+      - name: Upload unsigned archive for Apple signing
+        if: inputs.poolai-ios
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: PoolAIDesk-ios-unsigned-candidate
+          path: flutter/build/ios/archive/PoolAIDesk-ios-unsigned.xcarchive.zip
+          if-no-files-found: error
+          compression-level: 0
+
   build-for-macOS:
+    if: ${{ !inputs.poolai-mobile }}
     permissions:
       contents: read
     name: ${{ matrix.job.target }}
@@ -1036,14 +1058,6 @@ jobs:
       fail-fast: false
       matrix:
         job:
-          - {
-              target: x86_64-apple-darwin,
-              os: macos-26-intel, #macos-latest or macos-14 use M1 now, https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners/about-github-hosted-runners#:~:text=14%20GB-,macos%2Dlatest%20or%20macos%2D14,-The%20macos%2Dlatestlabel
-              extra-build-args: "",
-              extra-cargo-features: "",
-              arch: x86_64,
-              vcpkg-triplet: x64-osx,
-            }
           - {
               target: aarch64-apple-darwin,
               os: macos-26,
@@ -1575,7 +1589,7 @@ jobs:
           files: rustdesk-${{ env.VERSION }}-unsigned.tar.gz
 
   build-rustdesk-android:
-    if: ${{ !inputs.poolai-candidate }}
+    if: ${{ !inputs.poolai-candidate || (inputs.poolai-mobile && !inputs.poolai-ios) }}
     needs: [generate-bridge]
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
@@ -1800,6 +1814,7 @@ jobs:
           path: ./target/${{ matrix.job.target }}/release/liblibrustdesk.so
 
       - name: Build rustdesk
+        if: ${{ !inputs.poolai-mobile }}
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
@@ -1853,6 +1868,7 @@ jobs:
 
       # https://github.com/r0adkll/sign-android-release/issues/84#issuecomment-1889636075
       - name: Setup sign tool version variable
+        if: ${{ !inputs.poolai-mobile }}
         shell: bash
         run: |
           BUILD_TOOL_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)
@@ -1861,7 +1877,7 @@ jobs:
 
       - uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
         name: Sign app APK
-        if: env.ANDROID_SIGNING_KEY != null
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY != null
         id: sign-rustdesk
         with:
           releaseDirectory: ./signed-apk
@@ -1874,14 +1890,14 @@ jobs:
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
       - name: Upload Artifacts
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
           path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
       - name: Publish signed apk package
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           prerelease: true
@@ -1890,7 +1906,7 @@ jobs:
             ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
       - name: Publish unsigned apk package
-        if: env.ANDROID_SIGNING_KEY == null && env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY == null && env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           prerelease: true
@@ -1901,7 +1917,7 @@ jobs:
   build-rustdesk-android-universal:
     needs: [build-rustdesk-android]
     name: build rustdesk android universal apk
-    if: ${{ !inputs.poolai-candidate && (inputs.upload-artifact) }}
+    if: ${{ (!inputs.poolai-candidate || (inputs.poolai-mobile && !inputs.poolai-ios)) && inputs.upload-artifact }}
     runs-on: ubuntu-24.04
     env:
       reltype: release
@@ -2023,8 +2039,16 @@ jobs:
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
-          # temporary use debug sign config
-          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          if [[ "${{ inputs.poolai-mobile }}" == true ]]; then
+            app=flutter/android/app
+            sed -i 's/applicationId "com.carriez.flutter_hbb"/applicationId "online.poolai.desk"/; /signingConfig signingConfigs.release/d' "$app/build.gradle"
+            sed -i 's/android:label="RustDesk/android:label="PoolAIDesk/g' "$app/src/main/AndroidManifest.xml"
+            sed -i 's/RustDesk/PoolAIDesk/g' "$app/src/main/res/values/strings.xml"
+            sed -i 's/"RustDesk"/"PoolAIDesk"/g; s/"RustDesk Service/"PoolAIDesk Service/g' "$app/src/main/kotlin/com/carriez/flutter_hbb/MainService.kt"
+            sed -i 's/"RustDesk is Open"/"PoolAIDesk is Open"/' "$app/src/main/kotlin/com/carriez/flutter_hbb/BootReceiver.kt"
+          else
+            sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          fi
           mv ./flutter/android/app/src/main/jniLibs/arm64-v8a/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
           cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
           mv ./flutter/android/app/src/main/jniLibs/armeabi-v7a/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
@@ -2039,11 +2063,31 @@ jobs:
           pushd flutter
           flutter build apk "--${{ env.reltype }}" --target-platform android-arm64,android-arm,android-x64${{ env.x86_target }}
           popd
+          if [[ "${{ inputs.poolai-mobile }}" == true ]]; then
+            apk=flutter/build/app/outputs/apk/release/app-release-unsigned.apk
+            if [[ ! -f "$apk" ]]; then apk=flutter/build/app/outputs/flutter-apk/app-release.apk; fi
+            tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+            grep -F "package: name='online.poolai.desk'" "$RUNNER_TEMP/badging.txt"
+            grep -Fx "application-label:'PoolAIDesk'" "$RUNNER_TEMP/badging.txt"
+            mv "$apk" PoolAIDesk-${{ env.VERSION }}-universal-unsigned.apk
+            exit 0
+          fi
           mkdir -p signed-apk
           mv ./flutter/build/app/outputs/flutter-apk/app-${{ env.reltype }}.apk signed-apk/rustdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
 
+      - name: Upload PoolAIDesk for offline signing
+        if: ${{ inputs.poolai-mobile }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: PoolAIDesk-android-unsigned
+          path: PoolAIDesk-${{ env.VERSION }}-universal-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
       # https://github.com/r0adkll/sign-android-release/issues/84#issuecomment-1889636075
       - name: Setup sign tool version variable
+        if: ${{ !inputs.poolai-mobile }}
         shell: bash
         run: |
           BUILD_TOOL_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)
@@ -2052,7 +2096,7 @@ jobs:
 
       - uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
         name: Sign app APK
-        if: env.ANDROID_SIGNING_KEY != null
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY != null
         id: sign-rustdesk
         with:
           releaseDirectory: ./signed-apk
@@ -2065,14 +2109,14 @@ jobs:
           BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
 
       - name: Upload Artifacts
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rustdesk-${{ env.VERSION }}-universal.apk
           path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
       - name: Publish signed apk package
-        if: env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY != null && env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           prerelease: true
@@ -2081,7 +2125,7 @@ jobs:
             ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
       - name: Publish unsigned apk package
-        if: env.ANDROID_SIGNING_KEY == null && env.UPLOAD_ARTIFACT == 'true'
+        if: inputs.poolai-mobile == false && env.ANDROID_SIGNING_KEY == null && env.UPLOAD_ARTIFACT == 'true'
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           prerelease: true

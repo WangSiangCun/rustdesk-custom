@@ -511,6 +511,10 @@ pub enum Data {
     TrustedDeviceManagement(Box<authority::Request>),
     TrustedDeviceResponse(Result<crate::trusted_devices::authority::Response, String>),
     SecurityConfigError(String),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    PoolaiDeskRequest(crate::poolai_desk_account::PublicRequest),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    PoolaiDeskResponse(crate::poolai_desk_account::PublicResponse),
     #[cfg(all(target_os = "windows", feature = "flutter"))]
     PrinterData(Vec<u8>),
     InstallOption(Option<(String, String)>),
@@ -875,6 +879,11 @@ impl Drop for CheckIfRestart {
 
 async fn handle(data: Data, stream: &mut Connection) {
     match data {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::PoolaiDeskRequest(request) => {
+            let response = crate::poolai_desk_account::local_control(request).await;
+            allow_err!(stream.send(&Data::PoolaiDeskResponse(response)).await);
+        }
         Data::SystemInfo(_) => {
             let info = format!(
                 "log_path: {}, config: {}, username: {}",

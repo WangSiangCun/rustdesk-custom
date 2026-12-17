@@ -48,6 +48,7 @@ test "$(plutil -extract CFBundleName raw "$plist")" = PoolAIDesk
 test "$(plutil -extract CFBundleDisplayName raw "$plist")" = PoolAIDesk
 test "$(plutil -extract CFBundleExecutable raw "$plist")" = PoolAIDesk
 test "$(plutil -extract CFBundleIdentifier raw "$plist")" = chat.poolai.desk
+cmp flutter/macos/Runner/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 test "$(readlink "$work/mount/Applications")" = /Applications
 test "$(lipo -archs "$app/Contents/MacOS/PoolAIDesk")" = "$mach_arch"
 test "$(lipo -archs "$app/Contents/MacOS/service")" = "$mach_arch"

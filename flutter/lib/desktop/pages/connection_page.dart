@@ -1,5 +1,8 @@
 // main window right pane
 
+import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
+import 'package:flutter_hbb/common/widgets/poolai_workspace.dart';
+import 'package:flutter_hbb/common/widgets/peers_view.dart' show RecentPeersView, FavoritePeersView;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -157,7 +160,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
     widget.onSvcStatusChanged?.call();
     return Text(
       _svcStopped.value
-          ? translate("Service is not running")
+          ? (isPoolDesk ? '本机已停止接收远控' : translate("Service is not running"))
           : stateGlobal.svcStatus.value == SvcStatus.connecting
               ? translate("connecting_status")
               : stateGlobal.svcStatus.value == SvcStatus.notReady
@@ -224,7 +227,7 @@ class _ConnectionPageState extends State<ConnectionPage>
     if (_idController.text.isEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         final lastRemoteId = await bind.mainGetLastRemoteId();
-        if (lastRemoteId != _idController.id) {
+        if (mounted && _idController.text.isEmpty && lastRemoteId != _idController.id) {
           setState(() {
             _idController.id = lastRemoteId;
           });
@@ -238,6 +241,7 @@ class _ConnectionPageState extends State<ConnectionPage>
 
   @override
   void dispose() {
+    _showRemoteId.dispose();
     _idController.dispose();
     windowManager.removeListener(this);
     _allPeersLoader.clear();
@@ -301,9 +305,50 @@ class _ConnectionPageState extends State<ConnectionPage>
     }
   }
 
+  final _showRemoteId = ValueNotifier(false);
+
   @override
   Widget build(BuildContext context) {
     final isOutgoingOnly = bind.isOutgoingOnly();
+    if (isPoolDesk) {
+      final workspace = Column(children: [
+        Expanded(child: DeskWorkspace(
+          account: const DeskAccountButton(),
+          directory: ListenableBuilder(
+              listenable: gFFI.recentPeersModel,
+              builder: (context, _) => DeskDirectory(
+                knownPlatforms: {
+                  for (final peer in gFFI.recentPeersModel.peers)
+                    if (peer.platform.isNotEmpty) peer.id: peer.platform,
+                },
+                onConnect: (id) => connect(context, id),
+              ),
+            ),
+          recent: RecentPeersView(),
+          favorites: FavoritePeersView(),
+          showRemoteId: _showRemoteId,
+          remoteBuilder: _buildRemoteIDTextField,
+          onTab: (index) {
+            if (index > 0) gFFI.peerTabModel.setCurrentTab(index - 1);
+          },
+        )),
+        if (!isOutgoingOnly) const Divider(height: 1),
+        if (!isOutgoingOnly) const OnlineStatusWidget(),
+      ]);
+      if (isOutgoingOnly) return workspace;
+      final stopped = Get.find<RxBool>(tag: 'stop-service');
+      return Obx(() => stopped.value
+          ? DeskServicePrompt(
+              account: const DeskAccountButton(),
+              onStart: () async {
+                await start_service(true);
+                if (await mainGetBoolOption(kOptionStopService)) {
+                  throw StateError('Service is still stopped');
+                }
+              },
+            )
+          : workspace);
+    }
     return Column(
       children: [
         Expanded(
@@ -333,6 +378,7 @@ class _ConnectionPageState extends State<ConnectionPage>
       bool isTerminal = false,
       bool isTcpTunneling = false}) {
     var id = _idController.id;
+    if (id.isNotEmpty) _showRemoteId.value = false;
     connect(context, id,
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
@@ -450,6 +496,7 @@ class _ConnectionPageState extends State<ConnectionPage>
                     updateTextAndPreserveSelection(
                         fieldTextEditingController, _idController.text);
                     return Obx(() => TextField(
+                          autofocus: isPoolDesk,
                           autocorrect: false,
                           enableSuggestions: false,
                           keyboardType: TextInputType.visiblePassword,

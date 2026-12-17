@@ -290,6 +290,27 @@ class MainActivity : FlutterActivity() {
             if (documentPicker.handle(call, result)) return@setMethodCallHandler
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
+                "poolai_update" -> {
+                    val name = call.arguments as? String
+                    if (packageName != "online.poolai.desk" || name == null || !Regex("""PoolAIDesk-\d+\.\d+\.\d+-universal\.apk""").matches(name)) {
+                        result.success(false)
+                    } else {
+                        result.success(runCatching {
+                            val file = java.io.File(cacheDir, "poolai-updates/$name")
+                            require(file.isFile && file.canonicalFile == file.absoluteFile)
+                            val info = packageManager.getPackageArchiveInfo(file.path, android.content.pm.PackageManager.GET_SIGNATURES)
+                            val current = packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.GET_SIGNATURES)
+                            require(info != null && info.packageName == packageName && info.versionCode > current.versionCode)
+                            require(!info.signatures.isNullOrEmpty() && info.signatures.contentEquals(current.signatures))
+                            val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.poolaiupdates", file)
+                            startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            })
+                            true
+                        }.getOrDefault(false))
+                    }
+                }
                 "init_service" -> {
                     Intent(activity, MainService::class.java).also {
                         bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)

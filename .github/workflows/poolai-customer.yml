@@ -3,7 +3,7 @@ name: PoolAIDesk customer candidate
 on:
   workflow_dispatch:
   push:
-    branches: [poolai/customer-candidate]
+    branches: [poolai/customer-candidate, poolai/1.5.6, poolai/1.5.7, poolai/1.5.8, poolai/1.5.9]
 
 jobs:
   build:

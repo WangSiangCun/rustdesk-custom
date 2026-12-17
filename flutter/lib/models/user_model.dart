@@ -8,6 +8,7 @@ import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:get/get.dart';
 
 import '../common.dart';
+import '../common/widgets/poolai_desk_account.dart' show isPoolDesk;
 import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
@@ -51,7 +52,7 @@ class UserModel {
   }
 
   void refreshCurrentUser() async {
-    if (bind.isDisableAccount()) return;
+    if (isPoolDesk || bind.isDisableAccount()) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');

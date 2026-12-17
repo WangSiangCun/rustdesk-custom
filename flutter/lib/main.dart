@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -499,13 +500,12 @@ class _AppState extends State<App> with WidgetsBindingObserver {
               ? '${bind.mainGetAppNameSync()} Web Client V2 (Preview)'
               : desktopProductName,
           theme: MyTheme.lightTheme,
-          darkTheme: MyTheme.darkTheme,
-          themeMode: MyTheme.currentThemeMode(),
-          home: isDesktop
-              ? const DesktopTabPage()
-              : isWeb
-                  ? WebHomePage()
-                  : HomePage(),
+          darkTheme: isPoolDesk ? deskTheme(MyTheme.darkTheme) : MyTheme.darkTheme,
+          themeMode: isPoolDesk && MyTheme.getThemeModePreference() == ThemeMode.system
+              ? ThemeMode.dark : MyTheme.currentThemeMode(),
+          home: isPoolDesk
+              ? DeskGate(child: isDesktop ? const DesktopTabPage() : HomePage())
+              : isDesktop ? const DesktopTabPage() : isWeb ? WebHomePage() : HomePage(),
           localizationsDelegates: const [
             GlobalMaterialLocalizations.delegate,
             GlobalWidgetsLocalizations.delegate,

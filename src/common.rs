@@ -2516,9 +2516,9 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
 }
 
 pub fn load_custom_client() {
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "android", target_os = "ios"))]
     if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         {
             *config::APP_NAME.write().unwrap() = "PoolAIDesk".to_owned();
         }
@@ -2528,6 +2528,10 @@ pub fn load_custom_client() {
             .write()
             .unwrap()
             .insert("poolai-product-name".to_owned(), "PoolAIDesk".to_owned());
+        config::DEFAULT_DISPLAY_SETTINGS
+            .write()
+            .unwrap()
+            .insert(keys::OPTION_VIEW_STYLE.to_owned(), "adaptive".to_owned());
         config::OVERWRITE_SETTINGS.write().unwrap().extend(
             [
                 (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, "43.153.170.115:21116"),

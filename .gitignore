@@ -16,6 +16,7 @@ cert.pfx
 *.bak
 *png
 *svg
+!res/poolai-logo.svg
 *jpg
 sciter.dll
 **pdb
