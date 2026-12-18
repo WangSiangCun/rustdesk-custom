@@ -29,7 +29,7 @@ import 'package:window_size/window_size.dart' as window_size;
 
 import '../consts.dart';
 import 'common/widgets/overlay.dart';
-import 'common/widgets/poolai_desk_account.dart' show isPoolDesk, hasDeskAccount;
+import 'common/widgets/poolai_desk_account.dart' show isPoolDesk, hasDeskAccount, deskLoginMethod;
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
 import 'mobile/pages/view_camera_page.dart';
@@ -2587,6 +2587,12 @@ connectMainDesktop(String id,
         connToken: connToken,
         forceRelay: forceRelay);
   } else {
+    if (isPoolDesk && loginMethod.isEmpty && (password ?? '').isEmpty &&
+        (connToken ?? '').isEmpty && isSharedPassword != true) {
+      final method = deskLoginMethod(id);
+      if (method == null) return;
+      loginMethod = method;
+    }
     await rustDeskWinManager.newRemoteDesktop(id,
         loginMethod: loginMethod,
         password: password,

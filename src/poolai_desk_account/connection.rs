@@ -23,7 +23,7 @@ impl Incoming {
         let Ok(Answer::Public(value)) = request_host(Command::Offer(binding)).await else {
             return Self::default();
         };
-        if epoch.has_changed().unwrap_or(true) || ACCESS_BLOCKED.load(Ordering::SeqCst) {
+        if epoch.has_changed().unwrap_or(true) || ACCESS.blocked() {
             return Self::default();
         }
         let Ok(hello) = serde_json::from_value(value) else {
@@ -51,7 +51,7 @@ impl Incoming {
         let hello = self.hello.take().ok_or(Error::Denied)?;
         let binding = self.binding.ok_or(Error::Denied)?;
         let epoch = self.epoch.as_ref().ok_or(Error::Denied)?;
-        if epoch.has_changed().unwrap_or(true) || ACCESS_BLOCKED.load(Ordering::SeqCst) {
+        if epoch.has_changed().unwrap_or(true) || ACCESS.blocked() {
             return Err(Error::Denied);
         }
         let claim =
@@ -65,7 +65,7 @@ impl Incoming {
         else {
             return Err(Error::Protocol);
         };
-        if epoch.has_changed().unwrap_or(true) || ACCESS_BLOCKED.load(Ordering::SeqCst) {
+        if epoch.has_changed().unwrap_or(true) || ACCESS.blocked() {
             return Err(Error::Denied);
         }
         let (send, receive) = watch::channel(true);
@@ -93,7 +93,7 @@ impl Incoming {
         let Some(lease) = self.lease.as_ref() else {
             return Ok(());
         };
-        if ACCESS_BLOCKED.load(Ordering::SeqCst)
+        if ACCESS.blocked()
             || self
                 .epoch
                 .as_ref()
@@ -103,7 +103,7 @@ impl Incoming {
             return Err(Error::Denied);
         }
         request_host(Command::Check(lease.clone())).await?;
-        if ACCESS_BLOCKED.load(Ordering::SeqCst)
+        if ACCESS.blocked()
             || self
                 .epoch
                 .as_ref()
@@ -118,10 +118,7 @@ impl Incoming {
         let (Some(epoch), Some(valid)) = (self.epoch.as_mut(), self.valid.as_mut()) else {
             return std::future::pending().await;
         };
-        if ACCESS_BLOCKED.load(Ordering::SeqCst)
-            || !*valid.borrow()
-            || epoch.has_changed().unwrap_or(true)
-        {
+        if ACCESS.blocked() || !*valid.borrow() || epoch.has_changed().unwrap_or(true) {
             return;
         }
         tokio::select! { _ = epoch.changed() => {}, _ = valid.changed() => {} }
@@ -132,30 +129,42 @@ impl Incoming {
     }
 }
 
-pub async fn attach_claim(message: &mut Message, hash: &Hash, stream: &Stream) {
-    if hash.poolai_interlink_hello.is_empty() || hash.poolai_interlink_hello.len() > 4096 {
-        return;
-    }
+pub async fn attach_claim(
+    message: &mut Message,
+    hash: &Hash,
+    stream: &Stream,
+) -> Result<(), &'static str> {
     let Some(message::Union::LoginRequest(request)) = message.union.as_mut() else {
-        return;
+        return Err("本次连接不支持同账号互联");
     };
     if request.union.is_some() {
-        return;
+        return Err("仅远程桌面支持同账号互联");
     }
-    let Some(binding) = stream.channel_binding() else {
-        return;
-    };
-    let Ok(hello) = serde_json::from_slice(&hash.poolai_interlink_hello) else {
-        return;
-    };
-    let Ok(response) = forward(PublicRequest::Claim { hello, binding }).await else {
-        return;
-    };
-    let Ok(claim) = serde_json::from_value::<ConnectionClaim>(response.0) else {
-        return;
-    };
-    if let Ok(bytes) = serde_json::to_vec(&claim) {
-        request.poolai_interlink_claim = bytes.into();
-        request.password.clear();
+    let binding = stream
+        .channel_binding()
+        .ok_or("连接未完成加密验证，请检查两端版本和网络后重试")?;
+    if hash.poolai_interlink_hello.is_empty() {
+        return Err("对端未提供互联授权，请在对端检查账号登录、免确认开关和服务状态");
     }
+    if hash.poolai_interlink_hello.len() > 4096 {
+        return Err("对端互联信息异常，请更新客户端后重试");
+    }
+    let hello = serde_json::from_slice(&hash.poolai_interlink_hello)
+        .map_err(|_| "对端互联信息无效，请更新客户端后重试")?;
+    let response = forward(PublicRequest::Claim { hello, binding })
+        .await
+        .map_err(|_| "本机账号服务无响应，请检查服务状态后重试")?;
+    if let Some(reason) = response.0.get("reason").and_then(Value::as_str) {
+        return Err(match reason {
+            "expired" => "互联凭证已过期，请刷新设备列表并检查两端授权",
+            "denied" => "同账号验证未通过，请检查两端登录账号和互联授权",
+            _ => "账号服务暂时不可用，请检查网络后重试",
+        });
+    }
+    let claim = serde_json::from_value::<ConnectionClaim>(response.0)
+        .map_err(|_| "互联凭证无效，请刷新设备列表后重试")?;
+    let bytes = serde_json::to_vec(&claim).map_err(|_| "互联凭证处理失败，请重试")?;
+    request.poolai_interlink_claim = bytes.into();
+    request.password.clear();
+    Ok(())
 }

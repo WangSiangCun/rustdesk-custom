@@ -41,6 +41,7 @@ void main() {
     await t.pumpWidget(MaterialApp(
         home: DeskAccessGate(
             check: () => missing,
+            controlPane: deskControlPane(27, 3),
             request: (a) async {
               calls.add(a);
             },
@@ -50,7 +51,10 @@ void main() {
     await t.pump();
     missing = DeskAccess.accessibility;
     await t.pump(const Duration(seconds: 2));
-    expect(find.text('需要辅助功能权限'), findsOneWidget);
+    expect(find.text('允许远程操作键盘和鼠标'), findsOneWidget);
+    expect(find.text('系统设置 → 隐私与安全 → 系统与 App 保护覆盖'), findsOneWidget);
+    expect(deskControlPane(27, 2), '设备控制和数据访问');
+    expect(deskControlPane(26, 5), '辅助功能');
     missing = DeskAccess.input;
     await t.tap(find.text('重新检查'));
     await t.pump();
@@ -138,14 +142,16 @@ void main() {
                 )))));
     debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
     try {
+      expect(deskDeviceLabel({'name': 'PoolAIDesk', 'platform': 'win32'}).system, 'Windows');
+      expect(deskDeviceLabel({'name': 'PoolAIDesk'}, knownPlatform: 'Windows').system, 'Windows');
       await show('PoolAIDesk');
       expect(find.textContaining('macOS'), findsOneWidget);
-      expect(find.textContaining('系统未知'), findsOneWidget);
+      expect(find.textContaining('系统待同步'), findsOneWidget);
       expect(find.textContaining('Windows'), findsOneWidget);
       expect(find.textContaining('office'), findsOneWidget);
       for (final os in ['Linux', 'Android', 'iOS', 'Windows']) {
         await show('PoolAIDesk · $os');
-        expect(find.textContaining('系统未知'), findsNothing);
+        expect(find.textContaining('系统待同步'), findsNothing);
         expect(find.textContaining(os),
             os == 'Windows' ? findsNWidgets(2) : findsOneWidget);
         expect(find.text('连接'), findsNWidgets(2));
@@ -171,10 +177,10 @@ void main() {
     await show(false);
     expect(find.textContaining('需对方接受'), findsOneWidget);
     await show(true);
-    expect(find.textContaining('同账号免确认'), findsOneWidget);
+    expect(find.textContaining('同账号验证后免确认'), findsOneWidget);
     expect(find.textContaining('需对方接受'), findsNothing);
     await show(false);
-    expect(find.textContaining('同账号免确认'), findsNothing);
+    expect(find.textContaining('同账号验证后免确认'), findsNothing);
     expect(find.textContaining('需对方接受'), findsOneWidget);
   });
   testWidgets(

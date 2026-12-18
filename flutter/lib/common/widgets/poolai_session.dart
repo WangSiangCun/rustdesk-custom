@@ -13,11 +13,17 @@ class DeskSession {
   List<Map<String, dynamic>>? devices;
   int _epoch = 0;
   Timer? _expiry;
-  int? _deadline;
+  int? _deadline, _controlUntil;
+  bool get controlExpired => _controlUntil != null &&
+      DateTime.now().millisecondsSinceEpoch >= _controlUntil!;
+
+  String loginMethodFor(String id) => devices?.any((device) =>
+      device['remote_id'] == id && device['current'] != true &&
+      device['incoming'] == true) == true ? 'poolai-account' : '';
 
   void _clear() {
     _expiry?.cancel();
-    _deadline = null;
+    _deadline = _controlUntil = null;
     initialized = true;
     account = pendingKey = null;
     devices = null;
@@ -107,11 +113,15 @@ class DeskSession {
                   milliseconds:
                       _deadline! - DateTime.now().millisecondsSinceEpoch),
               expireIfDue);
+          // Keep the current directory during periodic refresh so a click in
+          // Recent/Favorites cannot fall back to a password mid-refresh.
+          if (action != 'current' || account != name) devices = null;
           account = name;
           initialized = true;
-          incoming = status['incoming'] == true;
+          final until = status['control_until'];
+          _controlUntil = until is int && until <= expires ? until * 1000 : null;
+          incoming = status['incoming'] == true && !controlExpired;
           pendingKey = null;
-          devices = null;
           changed();
           try {
             final page = await call('devices');
@@ -123,10 +133,14 @@ class DeskSession {
               return;
             }
             final data = page['directory'] as Map;
-            devices = (data['devices'] as List).cast<Map<String, dynamic>>();
+            devices = (data['devices'] as List).cast<Map<String, dynamic>>().map((d) =>
+                d['current'] == true ? {...d, 'incoming': incoming} : d).toList();
             truncated = data['truncated'] == true;
           } catch (_) {
-            if (epoch == _epoch) error = '设备列表暂时不可用，请刷新重试';
+            if (epoch == _epoch) {
+              devices = null;
+              error = '设备列表暂时不可用，请刷新重试';
+            }
           }
           break;
         case 'signed_out':

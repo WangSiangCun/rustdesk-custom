@@ -5,12 +5,19 @@ pub(super) enum LoginMethod {
     #[default]
     Automatic,
     RequestApproval,
+    PoolaiAccount,
 }
 
 impl LoginConfigHandler {
     pub(crate) fn set_login_method(&mut self, method: &str) -> bool {
         self.login_method = match method {
             "request-approval" => LoginMethod::RequestApproval,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            "poolai-account"
+                if self.conn_type == hbb_common::rendezvous_proto::ConnType::DEFAULT_CONN =>
+            {
+                LoginMethod::PoolaiAccount
+            }
             _ => return false,
         };
         true
@@ -24,6 +31,7 @@ impl LoginConfigHandler {
         match self.login_method {
             LoginMethod::Automatic => "",
             LoginMethod::RequestApproval => "request-approval",
+            LoginMethod::PoolaiAccount => "poolai-account",
         }
     }
 }
@@ -158,6 +166,34 @@ mod tests {
                 assert_eq!(password.is_empty(), skip);
             }
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn account_only_rejects_missing_offer_without_sending_manual_login() {
+        let session = Session::<FlutterHandler>::default();
+        {
+            let mut lc = session.lc.write().unwrap();
+            lc.conn_type = ConnType::FILE_TRANSFER;
+            assert!(!lc.set_login_method("poolai-account"));
+            lc.conn_type = ConnType::DEFAULT_CONN;
+            assert!(lc.set_login_method("poolai-account"));
+            assert_eq!(lc.get_login_method(), "poolai-account");
+            assert!(lc.skips_saved_password());
+        }
+        let (mut stream, mut peer) = connection().await;
+        assert!(
+            !client::handle_hash(
+                session.lc.clone(),
+                "preset",
+                Hash::default(),
+                &session,
+                &mut Default::default(),
+                &mut stream,
+            )
+            .await
+        );
+        assert!(peer.next_timeout(50).await.is_none());
     }
 
     #[tokio::test]

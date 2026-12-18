@@ -6,8 +6,66 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    time::{Duration, Instant},
+};
 use zeroize::Zeroizing;
+
+pub(super) fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "PoolAIDesk · Windows",
+        "macos" => "PoolAIDesk · macOS",
+        "linux" => "PoolAIDesk · Linux",
+        "android" => "PoolAIDesk · Android",
+        "ios" => "PoolAIDesk · iOS",
+        _ => "PoolAIDesk",
+    }
+}
+
+// A verified refresh can finish a restore interrupted by a network outage.
+// Explicit revocation wins over any delayed refresh, including one in flight.
+pub struct IncomingGate(AtomicU8);
+impl IncomingGate {
+    const RESTORING: u8 = 0;
+    const OPEN: u8 = 1;
+    const BLOCKED: u8 = 2;
+
+    pub const fn restoring() -> Self {
+        Self(AtomicU8::new(Self::RESTORING))
+    }
+    pub fn needs_refresh(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::RESTORING
+    }
+    pub fn blocked(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != Self::OPEN
+    }
+    pub fn block(&self) {
+        self.0.store(Self::BLOCKED, Ordering::SeqCst);
+    }
+    pub fn approved(&self, status: &PublicStatus) {
+        self.0.store(
+            if status.incoming {
+                Self::OPEN
+            } else {
+                Self::BLOCKED
+            },
+            Ordering::SeqCst,
+        );
+    }
+    pub fn verified_refresh(&self, status: &PublicStatus) {
+        if !status.incoming {
+            self.block();
+        } else {
+            let _ = self.0.compare_exchange(
+                Self::RESTORING,
+                Self::OPEN,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+}
 
 const APPROVAL_BUDGET: Duration = Duration::from_secs(170);
 
@@ -35,6 +93,8 @@ pub struct DeviceDirectory {
 #[serde(deny_unknown_fields)]
 struct DirectoryEntry {
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
     remote_id: String,
     current: bool,
     incoming: bool,
@@ -89,14 +149,7 @@ impl DesktopAccount {
             // Switching accounts must first revoke the old device session.
             return Err(Error::Denied);
         }
-        let name = match std::env::consts::OS {
-            "windows" => "PoolAIDesk · Windows",
-            "macos" => "PoolAIDesk · macOS",
-            "linux" => "PoolAIDesk · Linux",
-            "android" => "PoolAIDesk · Android",
-            "ios" => "PoolAIDesk · iOS",
-            _ => "PoolAIDesk",
-        };
+        let name = platform_name();
         let incoming = cfg!(any(
             target_os = "windows",
             target_os = "macos",
@@ -298,6 +351,10 @@ impl DesktopAccount {
     ) -> Result<ConnectionClaim> {
         hello.require_binding(channel_binding, now()?)?;
         let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        let at = now()?;
+        if identity.public_status(at).control_until <= at {
+            return Err(Error::Expired);
+        }
         let issued = cloud
             .signed(identity, "issue", &json!({"hello":hello}))
             .await?;
@@ -410,6 +467,7 @@ mod tests {
             session: encode(&[8; 32]),
             revision: 1,
             expires: now().unwrap() + 2400,
+            control_until: None,
             incoming,
         };
         let pending = Pending {
@@ -490,9 +548,45 @@ mod tests {
     }
 
     #[test]
+    fn verified_restore_retries_but_never_undoes_a_local_block() {
+        let (mut account, device) = fixture(true);
+        let status = account.accept(device).unwrap();
+        let gate = IncomingGate::restoring();
+        assert!(gate.blocked() && gate.needs_refresh());
+        gate.verified_refresh(&status);
+        assert!(!gate.blocked() && !gate.needs_refresh());
+        gate.block();
+        gate.verified_refresh(&status);
+        assert!(gate.blocked());
+        let pending = IncomingGate::restoring();
+        pending.block();
+        assert!(!pending.needs_refresh());
+        pending.verified_refresh(&status);
+        assert!(pending.blocked());
+    }
+
+    #[test]
+    fn legacy_device_reports_platform_on_explicit_reapproval() {
+        let (mut account, mut device) = fixture(false);
+        device.name = "PoolAIDesk".into();
+        account.accept(device).unwrap();
+        let enrollment = account
+            .identity
+            .as_ref()
+            .unwrap()
+            .reapprove_incoming()
+            .unwrap();
+        assert_eq!(enrollment.request().name, platform_name());
+        assert!(!account.incoming_allowed());
+    }
+
+    #[test]
     fn directory_exposes_only_display_fields() {
         let mut value = json!({"devices":[{"name":"Desk", "remote_id":"123456789", "current":true, "incoming":false}],"truncated":false});
         assert!(serde_json::from_value::<DeviceDirectory>(value.clone()).is_ok());
+        value["devices"][0]["platform"] = json!("Windows");
+        let directory = serde_json::from_value::<DeviceDirectory>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(directory).unwrap(), value);
         value["devices"][0]["session"] = json!("unexpected");
         assert!(serde_json::from_value::<DeviceDirectory>(value).is_err());
     }

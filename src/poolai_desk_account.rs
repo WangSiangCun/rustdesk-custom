@@ -7,16 +7,13 @@ pub use connection::{attach_claim, Incoming};
 use hbb_common::{config::Config, tokio};
 use poolai_interlink::{
     approval_cancellation::ApprovalCancellation,
-    desktop_account::{ConnectionClaim, ConnectionLease, DesktopAccount},
+    desktop_account::{ConnectionClaim, ConnectionLease, DesktopAccount, IncomingGate},
     CloudClient, Error, Hello,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, OnceLock,
-    },
+    sync::{mpsc, Arc, OnceLock},
     thread,
 };
 use tokio::sync::{oneshot, watch};
@@ -28,7 +25,7 @@ type Job = (Command, u64, oneshot::Sender<Reply>);
 static WORKER: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
 static CANCELLATION: OnceLock<ApprovalCancellation> = OnceLock::new();
 static ACCESS_EPOCH: OnceLock<watch::Sender<u64>> = OnceLock::new();
-static ACCESS_BLOCKED: AtomicBool = AtomicBool::new(true);
+static ACCESS: IncomingGate = IncomingGate::restoring();
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum PublicRequest {
@@ -145,7 +142,7 @@ pub async fn local_control(request: PublicRequest) -> PublicResponse {
         request,
         PublicRequest::Logout | PublicRequest::DisableIncoming | PublicRequest::EnableIncoming
     ) {
-        ACCESS_BLOCKED.store(true, Ordering::SeqCst);
+        ACCESS.block();
         Config::set_option(STORE_KEY.into(), String::new());
         access_epoch().send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
@@ -197,11 +194,12 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
     let mut account =
         DesktopAccount::restore(&Config::get_option(STORE_KEY), &secret).unwrap_or_default();
     match runtime.block_on(account.current(&cloud)) {
-        Ok(Some(status)) => ACCESS_BLOCKED.store(!status.incoming, Ordering::SeqCst),
-        Ok(None) => {}
+        Ok(Some(status)) => ACCESS.verified_refresh(&status),
+        Ok(None) => ACCESS.block(),
         // An unavailable network is not a logout. Keep the sealed identity
         // for retry, without granting incoming access on an unverified state.
-        Err(_) => ACCESS_BLOCKED.store(true, Ordering::SeqCst),
+        Err(Error::Transport) => {}
+        Err(_) => ACCESS.block(),
     }
     let cancellation = CANCELLATION.get_or_init(ApprovalCancellation::default);
     let mut active_generation = cancellation.generation();
@@ -233,7 +231,7 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
         };
         if approval && generation != cancellation.generation() {
             account = DesktopAccount::default();
-            ACCESS_BLOCKED.store(true, Ordering::SeqCst);
+            ACCESS.block();
             result = Err(Error::Expired);
         }
         if persist {
@@ -241,7 +239,7 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
                 let _ = reply.send(result);
                 continue;
             }
-            let sealed = if ACCESS_BLOCKED.load(Ordering::SeqCst) && account.incoming_allowed() {
+            let sealed = if ACCESS.blocked() && account.incoming_allowed() {
                 Ok(None)
             } else {
                 account.seal(&secret)
@@ -260,7 +258,7 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
         }
         if reply.send(result).is_err() && approval {
             account = DesktopAccount::default();
-            ACCESS_BLOCKED.store(true, Ordering::SeqCst);
+            ACCESS.block();
             access_epoch().send_modify(|epoch| *epoch = epoch.wrapping_add(1));
             Config::set_option(STORE_KEY.into(), String::new());
         }
@@ -276,14 +274,15 @@ async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudCli
         }
         Command::Public(PublicRequest::Poll) => match account.poll(cloud).await? {
             Some(status) => {
-                ACCESS_BLOCKED.store(!status.incoming, Ordering::SeqCst);
+                ACCESS.approved(&status);
                 json!({"state":"signed_in","status":status})
             }
             None => json!({"state":"pending"}),
         },
         Command::Public(PublicRequest::Current) => match account.current(cloud).await? {
             Some(mut status) => {
-                status.incoming &= !ACCESS_BLOCKED.load(Ordering::SeqCst);
+                ACCESS.verified_refresh(&status);
+                status.incoming &= !ACCESS.blocked();
                 json!({"state":"signed_in","status":status})
             }
             None => json!({"state":"signed_out"}),
@@ -310,7 +309,14 @@ async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudCli
                 .map_err(|_| Error::Protocol)?
         }
         Command::Offer(binding) => {
-            if ACCESS_BLOCKED.load(Ordering::SeqCst) {
+            // A background receiver may have no open window to refresh after startup.
+            if ACCESS.needs_refresh() {
+                match account.current(cloud).await? {
+                    Some(status) => ACCESS.verified_refresh(&status),
+                    None => ACCESS.block(),
+                }
+            }
+            if ACCESS.blocked() {
                 return Err(Error::Denied);
             }
             serde_json::to_value(account.offer(binding)?).map_err(|_| Error::Protocol)?
@@ -320,7 +326,7 @@ async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudCli
             claim,
             binding,
         } => {
-            if ACCESS_BLOCKED.load(Ordering::SeqCst) {
+            if ACCESS.blocked() {
                 return Err(Error::Denied);
             }
             return Ok(Answer::Lease(Arc::new(
@@ -328,7 +334,7 @@ async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudCli
             )));
         }
         Command::Check(lease) => {
-            if ACCESS_BLOCKED.load(Ordering::SeqCst) {
+            if ACCESS.blocked() {
                 return Err(Error::Denied);
             }
             account.check_incoming_lease(cloud, &lease).await?;

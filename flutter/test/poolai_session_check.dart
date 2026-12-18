@@ -42,10 +42,26 @@ Future<void> main() async {
   };
   await session.run('current');
   assert(session.error == null && session.devices!.single['name'] == 'Desk');
+  responses['devices']!['directory']['devices'] = [
+    {'current': true, 'remote_id': '123', 'incoming': true},
+    {'current': false, 'remote_id': '456', 'incoming': true},
+    {'current': false, 'remote_id': '789', 'incoming': false},
+  ];
+  await session.run('current');
+  assert(session.loginMethodFor('456') == 'poolai-account');
+  assert(session.loginMethodFor('123').isEmpty);
+  assert(session.loginMethodFor('789').isEmpty);
+  assert(session.loginMethodFor('999').isEmpty);
+  assert(!session.controlExpired);
+  responses['current']!['status']['control_until'] = 1;
+  await session.run('current');
+  assert(session.controlExpired && !session.incoming && session.account == 'test');
+  assert(session.devices!.first['incoming'] == false);
   responses['current'] = {'state': 'error', 'reason': 'unavailable'};
   await session.run('current');
   assert(session.account == 'test' && session.error != null);
   await session.run('logout');
+  assert(session.loginMethodFor('456').isEmpty && !session.controlExpired);
   assert(
       session.devices == null && session.account == null && !session.incoming);
   responses['current'] = {

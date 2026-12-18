@@ -11,13 +11,24 @@ enum DeskAccess {
   final String label, detail;
 }
 
+String deskControlPane(int major, int minor) {
+  if (major > 27 || major == 27 && minor >= 3) return '系统与 App 保护覆盖';
+  if (major == 27) return '设备控制和数据访问';
+  return '辅助功能';
+}
+
+String deskDeviceAccess(Map<String, dynamic> device) =>
+    device['incoming'] == true ? '同账号验证后免确认' : '需对方接受';
+
 /// Render the gate in the signed-in subtree. No navigator route can survive logout.
 class DeskAccessGate extends StatefulWidget {
   final DeskAccess? Function() check;
   final Future<void> Function(DeskAccess) request;
   final Widget child;
+  final String controlPane;
   const DeskAccessGate(
       {super.key,
+      this.controlPane = '辅助功能',
       required this.check,
       required this.request,
       required this.child});
@@ -94,24 +105,34 @@ class _DeskAccessGateState extends State<DeskAccessGate>
   Widget build(BuildContext context) {
     final access = missing;
     if (access == null) return widget.child;
+    final control = access == DeskAccess.accessibility;
+    final pane = control ? widget.controlPane : access.label;
+    final split = control && pane == '系统与 App 保护覆盖';
     return Scaffold(
         body: Stack(children: [
       const ModalBarrier(dismissible: false, color: Colors.black26),
       AlertDialog(
         scrollable: true,
         icon: const Icon(Icons.privacy_tip_outlined),
-        title: Text('需要${access.label}权限'),
+        title: Text(control ? '允许远程操作键盘和鼠标' : '需要${access.label}权限'),
         content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(access.detail),
               const SizedBox(height: 12),
-              Text(
-                  '请在「系统设置 → 隐私与安全性 → ${access.label}」中开启 PoolAIDesk，返回后将自动检查。'),
+              Text('系统设置 → 隐私与安全 → $pane'),
+              const SizedBox(height: 8),
+              Text(split
+                  ? '不要进入「无障碍」。在「系统与 App 保护覆盖」点「＋」，选择 PoolAIDesk，再选择允许控制的 App。'
+                  : '在列表中允许 PoolAIDesk。返回后会自动检查。'),
               const SizedBox(height: 12),
               Text(
-                  failed ? '请手动打开系统设置，并重新检查。' : '已经开启？请确认授权的是当前应用，然后彻底退出并重新打开。',
+                  failed
+                      ? '请按上方路径手动打开系统设置。'
+                      : split
+                          ? '返回后会自动检查。仅授权部分 App 时，其他窗口可能无法操作。'
+                          : '已经开启？请确认授权的是当前应用，然后彻底退出并重新打开。',
                   style: Theme.of(context).textTheme.bodySmall),
             ]),
         actions: [
@@ -220,24 +241,29 @@ class _DeskWorkspaceState extends State<DeskWorkspace> {
     Map<String, dynamic> device,
     {String? knownPlatform}) {
   final name = (device['name'] ?? '').toString().trim();
-  const prefix = 'PoolAIDesk · ';
-  final tagged = name.startsWith(prefix) ? name.substring(prefix.length) : '';
-  final raw = device['current'] == true
-      ? defaultTargetPlatform.name
-      : tagged.isNotEmpty
-          ? tagged
-          : knownPlatform ?? '';
-  final (system, icon) = switch (raw.toLowerCase()) {
-    'windows' => ('Windows', Icons.window_outlined),
-    'macos' || 'mac os' || 'mac os x' => ('macOS', Icons.desktop_mac_outlined),
-    'linux' => ('Linux', Icons.computer_outlined),
-    'android' => ('Android', Icons.android),
-    'ios' => ('iOS', Icons.phone_iphone),
-    _ => ('系统未知', Icons.devices_outlined),
-  };
-  final generic = name.isEmpty ||
-      name == 'PoolAIDesk' ||
-      (tagged.isNotEmpty && system != '系统未知');
+  final tag = RegExp(r'^PoolAIDesk\s*[·•-]\s*(.+)$', caseSensitive: false)
+      .firstMatch(name)?.group(1);
+  final platforms = [
+    if (device['current'] == true) defaultTargetPlatform.name,
+    device['platform'], tag, knownPlatform,
+  ];
+  var system = '系统待同步';
+  var icon = Icons.devices_outlined;
+  for (final raw in platforms.whereType<String>()) {
+    final os = switch (raw.trim().toLowerCase()) {
+      'windows' || 'win32' || 'win64' => ('Windows', Icons.window_outlined),
+      'macos' || 'mac os' || 'mac os x' || 'darwin' => ('macOS', Icons.desktop_mac_outlined),
+      'linux' => ('Linux', Icons.computer_outlined),
+      'android' => ('Android', Icons.android),
+      'ios' => ('iOS', Icons.phone_iphone),
+      _ => null,
+    };
+    if (os != null) {
+      (system, icon) = os;
+      break;
+    }
+  }
+  final generic = name.isEmpty || name == 'PoolAIDesk' || tag != null;
   return (title: generic ? system : name, system: system, icon: icon);
 }
 
@@ -316,7 +342,7 @@ class DeskDevices extends StatelessWidget {
       Row(children: [
         Expanded(
             child: Text(truncated ? '最近授权的 64 台设备' : '同账号设备 · ${rows.length}',
-                style: Theme.of(context).textTheme.labelLarge)),
+                style: Theme.of(context).textTheme.labelLarge?.copyWith(color: scheme.onSurface))),
         IconButton(
             tooltip: '刷新设备',
             onPressed: busy ? null : refresh,
@@ -336,7 +362,7 @@ class DeskDevices extends StatelessWidget {
                     final current = d['current'] == true;
                     final id = (d['remote_id'] ?? '').toString().trim();
                     final label = deskDeviceLabel(d,
-                        knownPlatform: d['platform'] as String?);
+                        knownPlatform: d['knownPlatform'] as String?);
                     return Material(
                         color: scheme.surface,
                         shape: RoundedRectangleBorder(
@@ -359,6 +385,9 @@ class DeskDevices extends StatelessWidget {
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
                                             fontWeight: FontWeight.w600)),
+                                    if (label.system == '系统待同步')
+                                      Text('连接成功或对端重新授权后更新系统信息',
+                                          style: Theme.of(context).textTheme.bodySmall),
                                     const SizedBox(height: 4),
                                     Text(
                                         [
@@ -366,9 +395,7 @@ class DeskDevices extends StatelessWidget {
                                             label.system,
                                           if (id.isNotEmpty) id,
                                           if (!current)
-                                            d['incoming'] == true
-                                                ? '同账号免确认'
-                                                : '需对方接受'
+                                            deskDeviceAccess(d)
                                         ].join('  ·  '),
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,

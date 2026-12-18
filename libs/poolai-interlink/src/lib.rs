@@ -76,6 +76,8 @@ pub struct Device {
     pub session: String,
     pub revision: u64,
     pub expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_until: Option<i64>,
     pub incoming: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -190,7 +192,11 @@ impl Identity {
             *self.seed,
             encode(&random::<32>()?),
             self.device.remote_id.clone(),
-            self.device.name.clone(),
+            if self.device.name.trim() == "PoolAIDesk" {
+                desktop_account::platform_name().into()
+            } else {
+                self.device.name.clone()
+            },
             true,
         )
     }
@@ -204,6 +210,9 @@ impl Identity {
             || device.session != old.session
             || device.remote_id != old.remote_id
             || device.expires != old.expires
+            || old
+                .control_until
+                .is_some_and(|until| device.control_until.unwrap_or(device.expires) > until)
             || device.revision < old.revision
             || (!old.incoming && device.incoming)
             || (old.incoming != device.incoming && device.revision <= old.revision)
@@ -216,9 +225,15 @@ impl Identity {
 
     pub(crate) fn public_status(&self, at: i64) -> PublicStatus {
         let logged_in = at < self.device.expires;
+        let control_until = self
+            .device
+            .control_until
+            .unwrap_or(self.device.expires)
+            .min(self.device.expires);
         PublicStatus {
             account_name: self.device.account_name.clone(),
-            incoming: logged_in && self.device.incoming,
+            incoming: logged_in && self.device.incoming && at < control_until,
+            control_until,
             logged_in,
             expires: self.device.expires,
         }
@@ -273,14 +288,15 @@ impl Identity {
         if !self.device.incoming {
             return Err(Error::Denied);
         }
-        if self.device.expires <= at + 1 {
+        let deadline = self.public_status(at).control_until;
+        if deadline <= at + 1 {
             return Err(Error::Expired);
         }
         let mut value = Hello {
             device_id: self.device.id.clone(),
             nonce: encode(&random::<32>()?),
             binding: encode(&binding),
-            expires: std::cmp::min(at + 25, self.device.expires),
+            expires: std::cmp::min(at + 25, deadline),
             proof: String::new(),
         };
         value.proof = encode(
@@ -369,6 +385,7 @@ pub struct PublicStatus {
     pub account_name: String,
     pub incoming: bool,
     pub logged_in: bool,
+    pub control_until: i64,
     pub expires: i64,
 }
 
@@ -419,7 +436,11 @@ impl Hello {
     }
     pub fn verify(&self, target: &Device, at: i64) -> Result<()> {
         self.validate_shape(at)?;
-        if self.device_id != target.id || !target.incoming || target.expires <= at {
+        if self.device_id != target.id
+            || !target.incoming
+            || target.expires <= at
+            || target.control_until.is_some_and(|deadline| deadline <= at)
+        {
             return Err(Error::Denied);
         }
         let public = decode::<32>(&target.public_key)?;
@@ -598,12 +619,28 @@ mod tests {
                 session: encode(&[9; 32]),
                 revision: 1,
                 expires: 4600,
+                control_until: None,
                 incoming,
             },
             1000,
         )
         .unwrap()
     }
+    #[test]
+    fn persistent_login_is_not_a_control_lease() {
+        let mut id = identity(true);
+        assert_eq!(id.public_status(1000).control_until, 4600);
+        let mut refreshed = id.device().clone();
+        refreshed.control_until = Some(1200);
+        id.apply_current(refreshed.clone(), 1100).unwrap();
+        assert_eq!(id.hello([1; 32], 1190).unwrap().expires, 1200);
+        assert!(id.public_status(1200).logged_in);
+        assert!(!id.public_status(1200).incoming);
+        assert!(id.hello([1; 32], 1200).is_err());
+        refreshed.control_until = None;
+        assert!(id.apply_current(refreshed, 1200).is_err());
+    }
+
     #[test]
     fn server_login_has_a_fixed_maximum_and_an_exclusive_deadline() {
         let mut device = identity(false).device().clone();

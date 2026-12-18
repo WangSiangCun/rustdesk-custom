@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:path_provider/path_provider.dart';
+import 'package:device_info_plus/device_info_plus.dart';
 import 'poolai_update.dart';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -10,7 +11,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
-import '../../common.dart' show globalKey, isDesktop, isWeb;
+import '../../common.dart' show globalKey, isDesktop, isWeb, gFFI;
 import 'poolai_session.dart';
 import 'poolai_workspace.dart';
 
@@ -30,6 +31,17 @@ final _session = DeskSession(
     (url) => launchUrl(url, mode: LaunchMode.externalApplication),
     () => _changes.value++);
 bool get hasDeskAccount => _session.account != null;
+
+// A directory entry selects a login flow, never authorizes a session.
+String? deskLoginMethod(String id) {
+  final method = _session.loginMethodFor(id);
+  if (method.isNotEmpty && _session.controlExpired) {
+    deskDialog();
+    return null;
+  }
+  return method;
+}
+
 ThemeData deskTheme(ThemeData base) => base.copyWith(
     scaffoldBackgroundColor: _bg,
     canvasColor: _bg,
@@ -178,9 +190,22 @@ Future<void> _requestAccess(DeskAccess access) async {
     DeskAccess.accessibility => bind.mainIsProcessTrusted(prompt: true),
     DeskAccess.input => bind.mainIsCanInputMonitoring(prompt: true),
   };
-  if (granted || _missingAccess() != access || access != DeskAccess.screen) return;
-  await launchUrl(Uri.parse(
-      'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));
+  if (granted || _missingAccess() != access) return;
+  const privacy = 'x-apple.systempreferences:com.apple.preference.security';
+  final pane = switch (access) {
+    DeskAccess.screen => 'Privacy_ScreenCapture',
+    // On 27.3 the old Accessibility link opens an unrelated, read-only list.
+    DeskAccess.accessibility => null,
+    DeskAccess.input => 'Privacy_ListenEvent',
+  };
+  for (final link in [if (pane != null) '$privacy?$pane', privacy]) {
+    try {
+      if (await launchUrl(Uri.parse(link), mode: LaunchMode.externalApplication)) return;
+    } catch (_) {
+      // Try the privacy overview when the individual pane is unavailable.
+    }
+  }
+  throw StateError('System Settings unavailable');
 }
 
 class DeskGate extends StatefulWidget {
@@ -193,11 +218,23 @@ class DeskGate extends StatefulWidget {
 class _GateState extends State<DeskGate> with WidgetsBindingObserver {
   late final Timer _refresh, _updates;
   bool _wasSignedIn = false;
+  String _controlPane = '键盘与鼠标控制（名称随系统版本而异）';
+
+  Future<void> _loadControlPane() async {
+    try {
+      final mac = await DeviceInfoPlugin().macOsInfo;
+      if (mounted) setState(() => _controlPane = deskControlPane(mac.majorVersion, mac.minorVersion));
+    } catch (_) {
+      if (mounted) setState(() => _controlPane = '系统与 App 保护覆盖、设备控制和数据访问或辅助功能');
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _changes.addListener(_onChange);
+    if (Platform.isMacOS) unawaited(_loadControlPane());
     _refresh = Timer.periodic(const Duration(minutes: 2), (_) => _sync());
     _auto = bind.mainGetLocalOption(key: _updateKey) != 'N';
     _updates = Timer.periodic(const Duration(hours: 6), (_) => _check());
@@ -245,7 +282,7 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
       valueListenable: _changes,
       builder: (context, _, __) => _session.account != null
           ? isDesktop && !isWeb && Platform.isMacOS
-              ? DeskAccessGate(check: _missingAccess, request: _requestAccess, child: widget.child)
+              ? DeskAccessGate(check: _missingAccess, request: _requestAccess, controlPane: _controlPane, child: widget.child)
               : widget.child
           : Scaffold(
               backgroundColor: _bg,
@@ -297,7 +334,7 @@ class DeskDirectory extends StatelessWidget {
       builder: (context, _, __) => DeskDevices(
           devices: _session.devices?.map((d) => <String, dynamic>{
               ...d,
-              'platform': knownPlatforms[d['remote_id']],
+              'knownPlatform': knownPlatforms[d['remote_id']],
             }).toList(),
           busy: _session.busy,
           truncated: _session.truncated,
@@ -338,6 +375,11 @@ class PoolAIDeskAccount extends StatelessWidget {
       builder: (context, _, __) {
         final s = _session;
         final signed = s.account != null;
+        final known = <String, String>{
+          if (signed && isDesktop)
+            for (final peer in gFFI.recentPeersModel.peers)
+              if (peer.platform.isNotEmpty) peer.id: peer.platform,
+        };
         return Theme(
             data: ThemeData.dark(useMaterial3: true).copyWith(
                 colorScheme:
@@ -393,7 +435,7 @@ class PoolAIDeskAccount extends StatelessWidget {
                             for (final d
                                 in s.devices ?? const <Map<String, dynamic>>[])
                               Builder(builder: (_) {
-                                    final label = deskDeviceLabel(d);
+                                    final label = deskDeviceLabel(d, knownPlatform: known[d['remote_id']]);
                                     return ListTile(
                                       contentPadding: EdgeInsets.zero,
                                       leading: Icon(label.icon),
@@ -404,18 +446,20 @@ class PoolAIDeskAccount extends StatelessWidget {
                                         if (label.title != label.system) label.system,
                                         d['remote_id'],
                                       ].join(' · ')),
-                                      trailing: Text(d['incoming'] == true
-                                          ? '同账号免确认' : '需接受'),
+                                      trailing: Text(deskDeviceAccess(d)),
                                     );
                                   }),
                             if (s.truncated) const Text('仅显示最近授权的 64 台设备'),
+                            if (isDesktop && s.controlExpired)
+                              const Text('登录仍有效，互联授权已到期。请重新登录，或在下方重新开启免确认并完成授权。',
+                                  style: TextStyle(color: _mint)),
                             if (isDesktop)
                               SwitchListTile.adaptive(
                                   contentPadding: EdgeInsets.zero,
-                                  value: s.incoming,
+                                  value: s.incoming && !s.controlExpired,
                                   title: const Text('允许同账号设备免确认连接本机'),
                                   subtitle:
-                                      const Text('电脑首次登录时默认申请开启，同账号设备验证通过后免密码、免点接受。可随时关闭；重新开启需确认授权。'),
+                                      const Text('两端设备授权有效且同账号验证通过，首次连接也无需点接受。可随时关闭。'),
                                   onChanged: s.busy
                                       ? null
                                       : (v) => s.run(v

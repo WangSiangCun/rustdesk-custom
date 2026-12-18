@@ -626,7 +626,10 @@ impl Client {
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
-        if !crate::get_webrtc_enabled() {
+        // Account claims require Stream::channel_binding; WebRTC has no exporter.
+        if !crate::get_webrtc_enabled()
+            || interface.get_lch().read().unwrap().login_method == login_method::LoginMethod::PoolaiAccount
+        {
             return false;
         }
         if Config::is_proxy() {
@@ -4543,6 +4546,15 @@ pub fn handle_login_error(
     err: &str,
     interface: &impl Interface,
 ) -> bool {
+    if matches!(
+        err,
+        LOGIN_MSG_NO_PASSWORD_ACCESS | LOGIN_MSG_PASSWORD_EMPTY | LOGIN_MSG_PASSWORD_WRONG
+            | "Account authorization failed"
+    ) && lc.read().unwrap().login_method == login_method::LoginMethod::PoolaiAccount
+    {
+        interface.on_error("对端未接受同账号凭证，请刷新设备列表并核对两端授权");
+        return false;
+    }
     if err == LOGIN_MSG_PASSWORD_EMPTY {
         lc.write().unwrap().password = Default::default();
         interface.msgbox("input-password", "Password Required", "", "");
@@ -4719,6 +4731,16 @@ pub async fn handle_hash(
             return false;
         }
     }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if lc.read().unwrap().login_method == login_method::LoginMethod::PoolaiAccount {
+        if let Err(error) =
+            send_login(lc, String::new(), String::new(), Vec::new(), trust, peer).await
+        {
+            interface.on_error(&error.to_string());
+            return false;
+        }
+        return true;
+    }
     // last password
     let mut password = lc.read().unwrap().password.clone();
     // preset password
@@ -4874,8 +4896,20 @@ async fn send_login(
         .create_login_msg(os_username, os_password, password);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let hash = lc.read().unwrap().hash.clone();
-        crate::poolai_desk_account::attach_claim(&mut msg_out, &hash, peer).await;
+        let (hash, account_only) = {
+            let config = lc.read().unwrap();
+            (
+                config.hash.clone(),
+                config.login_method == login_method::LoginMethod::PoolaiAccount,
+            )
+        };
+        if let Err(reason) =
+            crate::poolai_desk_account::attach_claim(&mut msg_out, &hash, peer).await
+        {
+            if account_only {
+                bail!("{}", reason);
+            }
+        }
     }
     let msg_out = trust.login(msg_out).await?;
     peer.send(&msg_out).await
