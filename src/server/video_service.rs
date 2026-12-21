@@ -30,14 +30,7 @@ use crate::{
     privacy_mode::{is_current_privacy_mode_impl, PRIVACY_MODE_IMPL_WIN_MAG},
     ui_interface::is_installed,
 };
-use hbb_common::{
-    anyhow::anyhow,
-    config,
-    tokio::sync::{
-        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        Mutex as TokioMutex,
-    },
-};
+use hbb_common::{anyhow::anyhow, config};
 #[cfg(feature = "hwcodec")]
 use scrap::hwcodec::{HwRamEncoder, HwRamEncoderConfig};
 #[cfg(feature = "vram")]
@@ -59,6 +52,7 @@ use std::{
     collections::HashSet,
     io::ErrorKind::WouldBlock,
     ops::{Deref, DerefMut},
+    sync::mpsc,
     time::{self, Duration, Instant},
 };
 
@@ -119,8 +113,8 @@ impl DxgiRecoveryState {
     }
 }
 
-type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
-type FrameFetchedNotifierReceiver = Arc<TokioMutex<UnboundedReceiver<(i32, Option<Instant>)>>>;
+type FrameFetchedNotifierSender = mpsc::Sender<(i32, Option<Instant>)>;
+type FrameFetchedNotifierReceiver = Arc<Mutex<mpsc::Receiver<(i32, Option<Instant>)>>>;
 
 lazy_static::lazy_static! {
     static ref FRAME_FETCHED_NOTIFIERS: Mutex<HashMap<usize, (FrameFetchedNotifierSender, FrameFetchedNotifierReceiver)>> = Mutex::new(HashMap::default());
@@ -203,47 +197,28 @@ impl VideoFrameController {
         }
     }
 
-    #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
+    // This is a dedicated capture thread. Waiting on a synchronous receiver
+    // avoids constructing a fresh Tokio runtime on every frame and every poll.
+    fn try_wait_next(&self, fetched: &mut HashSet<i32>, timeout_millis: u64) {
         if self.send_conn_ids.is_empty() {
             return;
         }
-
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
-        let receiver = {
-            match FRAME_FETCHED_NOTIFIERS
-                .lock()
-                .unwrap()
-                .get(&self.display_idx)
-            {
-                Some(notifier) => notifier.1.clone(),
-                None => {
-                    return;
-                }
-            }
+        let receiver = FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .get(&self.display_idx)
+            .map(|(_, rx)| rx.clone());
+        let Some(receiver) = receiver else {
+            return;
         };
-        let mut receiver_guard = receiver.lock().await;
-        match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+        let rx = receiver.lock().unwrap();
+        if let Ok(first) = rx.recv_timeout(Duration::from_millis(timeout_millis)) {
+            for (id, sent) in std::iter::once(first).chain(rx.try_iter()) {
+                // A late notification from a preceding frame or a departed
+                // viewer must not unblock a different viewer's pending frame.
+                if self.send_conn_ids.contains(&id) && sent.map_or(true, |tm| tm >= self.cur) {
+                    fetched.insert(id);
                 }
-                fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
-            }
-        }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
             }
         }
     }
@@ -305,8 +280,8 @@ pub fn new(source: VideoSource, idx: usize) -> GenericService {
         .unwrap()
         .entry(idx)
         .or_insert_with(|| {
-            let (tx, rx) = unbounded_channel();
-            (tx, Arc::new(TokioMutex::new(rx)))
+            let (tx, rx) = mpsc::channel();
+            (tx, Arc::new(Mutex::new(rx)))
         });
     let vs = VideoService {
         sp: GenericService::new(get_service_name(source, idx), true),
@@ -1092,6 +1067,35 @@ fn setup_encoder(
     let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
+    #[cfg(all(windows, feature = "hwcodec"))]
+    if source == VideoSource::Monitor
+        && crate::get_builtin_option("poolai-product-name") == "PoolAIDesk"
+    {
+        let fps = VIDEO_QOS.lock().unwrap().encoder_fps();
+        if fps > 30 {
+            let fast = match &encoder_cfg {
+                #[cfg(feature = "vram")]
+                EncoderCfg::VRAM(_) => VRamEncoder::new_with_fps(encoder_cfg.clone(), fps)
+                    .map(|hw| Encoder {
+                        codec: Box::new(hw),
+                    })
+                    .map_err(|err| log::trace!("High-rate encoder unavailable: {err:?}"))
+                    .ok(),
+                EncoderCfg::HWRAM(_) => HwRamEncoder::new_with_fps(encoder_cfg.clone(), fps)
+                    .map(|hw| Encoder {
+                        codec: Box::new(hw),
+                    })
+                    .map_err(|err| log::trace!("High-rate encoder unavailable: {err:?}"))
+                    .ok(),
+                _ => None,
+            };
+            if let Some(encoder) = fast {
+                return Ok((encoder, encoder_cfg, codec_format, use_i444, recorder));
+            }
+        }
+    }
+    // On high-rate initialization failure retry the original hardware setup
+    // before allowing the normal software fallback.
     let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
     Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
 }
@@ -1575,7 +1579,30 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{refresh_allowed, VideoFrameController, FRAME_FETCHED_NOTIFIERS};
+
+    #[test]
+    fn frame_wait_filters_stale_and_unrelated_viewers() {
+        let idx = usize::MAX;
+        let (tx, rx) = std::sync::mpsc::channel();
+        FRAME_FETCHED_NOTIFIERS.lock().unwrap().insert(
+            idx,
+            (tx.clone(), std::sync::Arc::new(std::sync::Mutex::new(rx))),
+        );
+        let mut ctl = VideoFrameController::new(idx);
+        ctl.send_conn_ids.extend([1, 2]);
+        tx.send((1, Some(ctl.cur - std::time::Duration::from_millis(1))))
+            .unwrap();
+        tx.send((3, None)).unwrap();
+        tx.send((2, Some(ctl.cur))).unwrap();
+        let mut fetched = std::collections::HashSet::new();
+        ctl.try_wait_next(&mut fetched, 0);
+        assert_eq!(fetched, std::collections::HashSet::from([2]));
+        tx.send((1, None)).unwrap();
+        ctl.try_wait_next(&mut fetched, 0);
+        assert_eq!(fetched, ctl.send_conn_ids);
+        FRAME_FETCHED_NOTIFIERS.lock().unwrap().remove(&idx);
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {

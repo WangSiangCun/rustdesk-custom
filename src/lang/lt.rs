@@ -834,5 +834,18 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Įgalinti Unicode įvestį"),
         ("unicode-input-tip", "Perimti Unicode tekstą, kurį siunčia tokie įrankiai kaip KeePassXC Auto-Type. Reikalingas įvesties šaltinis 1."),
         ("Remote terminal access requires an active desktop session", "Nuotolinei prieigai prie terminalo reikia aktyvaus darbalaukio seanso"),
+        ("Smart mode", ""),
+        ("Smooth mode", ""),
+        ("Ultra smooth", ""),
+        ("Quality first", ""),
+        ("Weak network", ""),
+        ("Performance mode", ""),
+        ("Requested FPS", ""),
+        ("Queued frames", ""),
+        ("Frame processing", ""),
+        ("Receive rate", ""),
+        ("Render FPS", ""),
+        ("Network delay", ""),
+        ("Target bitrate", ""),
     ].iter().cloned().collect();
 }

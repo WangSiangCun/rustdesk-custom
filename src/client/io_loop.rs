@@ -71,6 +71,41 @@ use std::{
     },
 };
 
+fn take_pointer_burst(
+    mut event: Data,
+    rx: &mut mpsc::UnboundedReceiver<Data>,
+    buttons: &mut i32,
+) -> (Data, Option<Data>) {
+    use crate::input::{MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_MOVE, MOUSE_TYPE_UP};
+    let mut hover = |d: &Data| {
+        let Data::Message(msg) = d else {
+            return false;
+        };
+        let Some(message::Union::MouseEvent(m)) = &msg.union else {
+            return false;
+        };
+        let button = m.mask >> 3;
+        match m.mask & MOUSE_TYPE_MASK {
+            MOUSE_TYPE_DOWN => *buttons |= button,
+            MOUSE_TYPE_UP => *buttons &= !button,
+            _ => {}
+        }
+        m.mask == MOUSE_TYPE_MOVE && *buttons == 0 && m.modifiers.is_empty()
+    };
+    if hover(&event) {
+        for _ in 0..15 {
+            let Ok(next) = rx.try_recv() else {
+                break;
+            };
+            if !hover(&next) {
+                return (event, Some(next));
+            }
+            event = next;
+        }
+    }
+    (event, None)
+}
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -99,6 +134,7 @@ pub struct Remote<T: InvokeUiSession> {
     peer_info: ParsedPeerInfo,
     video_threads: HashMap<usize, VideoThread>,
     last_auto_fps: Option<usize>,
+    feedback: crate::stream_tuning::Feedback,
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
@@ -153,6 +189,7 @@ impl<T: InvokeUiSession> Remote<T> {
             peer_info: Default::default(),
             video_threads: Default::default(),
             last_auto_fps: None,
+            feedback: Default::default(),
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
@@ -289,6 +326,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
+                let mut buttons_down = 0i32;
 
                 loop {
                     tokio::select! {
@@ -324,8 +362,12 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
-                                    break;
+                                // Collapse only adjacent, unmodified absolute hover events.
+                                // Never reorder across a click, a drag, a key, wheel or relative move.
+                                let (event, barrier) = take_pointer_burst(d, &mut self.receiver, &mut buttons_down);
+                                if !self.handle_msg_from_ui(event, &mut peer).await { break; }
+                                if let Some(next) = barrier {
+                                    if !self.handle_msg_from_ui(next, &mut peer).await { break; }
                                 }
                             }
                         }
@@ -397,12 +439,20 @@ impl<T: InvokeUiSession> Remote<T> {
 
                             let fps = self.video_threads.iter().map(|(k, v)| {
                                 // Correcting the inaccuracy of status_timer
-                                (k.clone(), (*v.frame_count.read().unwrap() as i32) * 1000 / elapsed as i32)
+                                let frames = std::mem::take(&mut *v.frame_count.write().unwrap());
+                                (*k, frames as i32 * 1000 / elapsed as i32)
                             }).collect::<HashMap<usize, i32>>();
-                            self.video_threads.iter().for_each(|(_, v)| {
-                                *v.frame_count.write().unwrap() = 0;
+                            self.fps_control(&fps, &mut peer).await;
+                            let displays = self.video_threads.iter().map(|(idx, t)| {
+                                (*idx, (t.video_queue.read().unwrap().len(), t.decode_us.swap(0, Ordering::Relaxed)))
+                            }).collect::<HashMap<_,_>>();
+                            let limit = self.last_auto_fps.or_else(|| {
+                                *self.handler.lc.read().unwrap().custom_fps.lock().unwrap()
                             });
-                            self.fps_control(direct, fps.clone(), &mut peer).await;
+                            let stream_stats = Some(serde_json::json!({
+                                "displays": displays, "limit": limit,
+                                "direct": direct, "transport": stream_type,
+                            }).to_string());
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -417,6 +467,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             };
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
+                                stream_stats,
                                 fps,
                                 chroma,
                                 codec_format,
@@ -1562,109 +1613,63 @@ impl<T: InvokeUiSession> Remote<T> {
     #[inline]
     async fn fps_control(
         &mut self,
-        direct: bool,
-        real_fps_map: HashMap<usize, i32>,
+        real_fps_map: &HashMap<usize, i32>,
         peer: &mut Stream,
     ) {
         self.video_threads.iter_mut().for_each(|(k, v)| {
             let real_fps = real_fps_map.get(k).cloned().unwrap_or_default();
             if real_fps == 0 {
-                v.fps_control.inactive_counter += 1;
+                v.fps_control.inactive_counter = v.fps_control.inactive_counter.saturating_add(1);
             } else {
                 v.fps_control.inactive_counter = 0;
             }
         });
-        let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
-        let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
-            custom_fps = 30;
+        let requested = self.handler.lc.read().unwrap().custom_fps.clone();
+        let requested = requested.lock().unwrap().unwrap_or(30).clamp(1, 120);
+        let mut capacity = None::<usize>;
+        let mut backlog = 0;
+        for thread in self.video_threads.values() {
+            if thread.fps_control.inactive_counter >= 15
+                && thread.video_queue.read().unwrap().is_empty()
+            {
+                continue;
+            }
+            // A new or idle monitor with no estimate must not disable feedback for the rest.
+            if let Some(rate) = *thread.decode_fps.read().unwrap() {
+                capacity = Some(capacity.map_or(rate, |n| n.min(rate)));
+                let depth = thread.video_queue.read().unwrap().len();
+                backlog = backlog.max(crate::stream_tuning::queue_ms(depth, rate));
+            }
         }
-        let inactive_threshold = 15;
-        let max_queue_len = self
-            .video_threads
-            .iter()
-            .map(|v| v.1.video_queue.read().unwrap().len())
-            .max()
-            .unwrap_or_default();
-        let min_decode_fps = self
-            .video_threads
-            .iter()
-            .filter(|v| v.1.fps_control.inactive_counter < inactive_threshold)
-            .map(|v| *v.1.decode_fps.read().unwrap())
-            .min()
-            .flatten();
-        let Some(min_decode_fps) = min_decode_fps else {
+        let Some(capacity) = capacity else {
             return;
         };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
-        } else {
-            min_decode_fps * 4 / 5 // 30 got 24
-        };
-        if limited_fps > custom_fps {
-            limited_fps = custom_fps;
-        }
-        let last_auto_fps = self.last_auto_fps;
-        let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
-        let mut fps_trending = |display: usize| {
-            let thread = self.video_threads.get_mut(&display)?;
-            let ctl = &mut thread.fps_control;
-            let len = thread.video_queue.read().unwrap().len();
-            let decode_fps = thread.decode_fps.read().unwrap().clone()?;
-            let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
-            if ctl.inactive_counter > inactive_threshold {
-                return None;
-            }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
-                ctl.idle_counter = 0;
-                return Some(false);
-            }
-            if len <= 1 {
-                ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
-                    return Some(true);
-                }
-            }
-            if len > 1 {
-                ctl.idle_counter = 0;
-            }
-            None
-        };
-        let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
-        let should_decrease = trendings.iter().any(|v| *v == Some(false));
-        let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
-            // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
-            }
-            if auto_fps < 1 {
-                auto_fps = 1;
-            }
-            if Some(auto_fps) != last_auto_fps {
-                let mut misc = Misc::new();
-                misc.set_option(OptionMessage {
-                    custom_fps: auto_fps as _,
-                    ..Default::default()
-                });
-                let mut msg = Message::new();
-                msg.set_misc(misc);
-                // Send inline so a queued manual FPS update is applied after this decision.
-                allow_err!(peer.send(&msg).await);
-                log::info!("Set fps to {}", auto_fps);
-                self.last_auto_fps = Some(auto_fps);
+        let limit = crate::stream_tuning::decode_limit(capacity, requested);
+        if let Some(target) = self.feedback.next(self.last_auto_fps, limit, backlog) {
+            let mut misc = Misc::new();
+            misc.set_option(OptionMessage {
+                custom_fps: target as _,
+                ..Default::default()
+            });
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            // Only remember delivered updates. Manual changes reset the feedback window.
+            if peer.send(&msg).await.is_ok() {
+                log::trace!("stream fps cap={target}, backlog_ms={backlog}");
+                self.last_auto_fps = Some(target);
             }
         }
         // send refresh
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::min(min_decode_fps, video_queue.capacity() / 2);
-            if ctl.refresh_times < 20 // enough
-                    && (video_queue.len() > tolerable
-                            && (ctl.refresh_times == 0 || ctl.last_refresh_instant.map(|t|t.elapsed().as_secs() > 10).unwrap_or(false)))
+            let rate = thread.decode_fps.read().unwrap().unwrap_or(capacity);
+            // Request resynchronisation after ~250 ms of work, not a full second.
+            let tolerable = (rate / 4).max(4).min(video_queue.capacity() / 2);
+            if ctl.overflow_since.is_none()
+                && ctl.refresh_times < 20
+                && video_queue.len() > tolerable
+                && ctl.last_refresh_instant.map_or(true, |t| t.elapsed().as_secs() > 10)
             {
                 // Refresh causes client set_display, left frames cause flickering.
                 drop(video_queue);
@@ -1735,17 +1740,22 @@ impl<T: InvokeUiSession> Remote<T> {
                         return true;
                     };
                     if Self::contains_key_frame(&vf) {
+                        thread.fps_control.overflow_since = None;
                         thread
                             .video_sender
                             .send(MediaData::VideoFrame(Box::new(vf)))
                             .ok();
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push(vf).is_some() {
-                            drop(video_queue);
-                            self.handler.refresh_video(display as _);
-                        } else {
+                        // Never evict a reference underneath a queued dependent frame.
+                        // Once a delta is lost, wait for a keyframe and pace refresh requests.
+                        let lost = &mut thread.fps_control.overflow_since;
+                        if lost.is_none() && video_queue.push(vf).is_ok() {
                             thread.video_sender.send(MediaData::VideoQueue).ok();
+                        } else if lost.map_or(true, |t| t.elapsed() >= Duration::from_secs(2)) {
+                            drop(video_queue);
+                            *lost = Some(Instant::now());
+                            self.handler.refresh_video(display as _);
                         }
                     }
                 }
@@ -2912,12 +2922,14 @@ impl<T: InvokeUiSession> Remote<T> {
         let video_queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
         let (video_sender, video_receiver) = std::sync::mpsc::channel::<MediaData>();
         let decode_fps = Arc::new(RwLock::new(None));
+        let decode_us = Arc::new(AtomicUsize::new(0));
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
+            decode_us: decode_us.clone(),
             frame_count: frame_count.clone(),
             fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
@@ -2929,6 +2941,7 @@ impl<T: InvokeUiSession> Remote<T> {
             video_receiver,
             video_queue,
             decode_fps,
+            decode_us,
             self.chroma.clone(),
             discard_queue,
             move |display: usize,
@@ -3160,14 +3173,15 @@ impl RemoveJob {
 struct FpsControl {
     refresh_times: usize,
     last_refresh_instant: Option<Instant>,
-    idle_counter: usize,
     inactive_counter: usize,
+    overflow_since: Option<Instant>,
 }
 
 struct VideoThread {
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
+    decode_us: Arc<AtomicUsize>,
     frame_count: Arc<RwLock<usize>>,
     discard_queue: Arc<RwLock<bool>>,
     fps_control: FpsControl,
@@ -3177,6 +3191,71 @@ impl Drop for VideoThread {
     fn drop(&mut self) {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
         *self.discard_queue.write().unwrap() = true;
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+    use crate::input::*;
+
+    #[test]
+    fn hover_batches_preserve_drag_click_key_wheel_and_relative_order() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let left = MOUSE_BUTTON_LEFT << 3;
+        let mut buttons = 0;
+        for (i, mask) in [
+            0,
+            0,
+            0,
+            left | MOUSE_TYPE_DOWN,
+            0,
+            0,
+            left | MOUSE_TYPE_UP,
+            0,
+            0,
+            MOUSE_TYPE_MOVE_RELATIVE,
+            MOUSE_TYPE_MOVE_RELATIVE,
+            MOUSE_TYPE_WHEEL,
+            0,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut msg = Message::new();
+            let mut m = MouseEvent {
+                mask,
+                x: i as _,
+                ..Default::default()
+            };
+            if i == 13 {
+                m.modifiers.push(ControlKey::Alt.into());
+            }
+            msg.set_mouse_event(m);
+            tx.send(Data::Message(msg)).unwrap();
+            if i == 14 {
+                let mut key = Message::new();
+                key.set_key_event(KeyEvent::new());
+                tx.send(Data::Message(key)).unwrap();
+            }
+        }
+        let mut out = vec![];
+        while let Ok(first) = rx.try_recv() {
+            let (event, barrier) = take_pointer_burst(first, &mut rx, &mut buttons);
+            for data in std::iter::once(event).chain(barrier) {
+                let Data::Message(msg) = data else { panic!() };
+                out.push(if msg.has_mouse_event() {
+                    msg.mouse_event().x
+                } else {
+                    -1
+                });
+            }
+        }
+        assert_eq!(out, [2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, -1, 15]);
+        assert_eq!(buttons, 0);
     }
 }
 
@@ -3258,6 +3337,7 @@ mod tests {
                 video_queue: Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE))),
                 video_sender,
                 decode_fps: Arc::new(RwLock::new(Some(23))),
+                decode_us: Default::default(),
                 frame_count: Default::default(),
                 discard_queue: Default::default(),
                 fps_control: Default::default(),
@@ -3273,7 +3353,7 @@ mod tests {
                     .await;
             } else {
                 remote
-                    .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+                    .fps_control(&HashMap::from([(0, 20)]), &mut peer)
                     .await;
             }
             let bytes = timeout(1000, far.next())

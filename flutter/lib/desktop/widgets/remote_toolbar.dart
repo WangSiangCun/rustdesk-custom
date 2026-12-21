@@ -7,6 +7,8 @@ import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
+import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart'
+    show isPoolDesk;
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -1977,7 +1979,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
           final v = data as List<TRadioMenu<String>>;
           return _SubmenuButton(
             ffi: widget.ffi,
-            child: Text(translate('Image Quality')),
+            child: Text(
+                translate(isPoolDesk ? 'Performance mode' : 'Image Quality')),
             menuChildren: v
                 .map((e) => RdoMenuButton<String>(
                     value: e.value,

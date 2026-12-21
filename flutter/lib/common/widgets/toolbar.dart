@@ -10,6 +10,8 @@ import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/models/model.dart';
+import 'package:flutter_hbb/models/stream_profile.dart';
+import 'poolai_desk_account.dart' show isPoolDesk;
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/shortcut_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
@@ -853,6 +855,42 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
   final groupValue =
       await bind.sessionGetImageQuality(sessionId: ffi.sessionId) ?? '';
+  if (isPoolDesk) {
+    final sid = ffi.sessionId;
+    final saved =
+        await bind.sessionGetPeerOption(sessionId: sid, name: streamProfileKey);
+    final highRate = versionCmp(ffi.ffiModel.pi.version, '1.2.0') >= 0 &&
+        (ffi.ffiModel.direct == true || !await bind.mainIsUsingPublicServer());
+    final current = StreamProfile.restore(groupValue, saved, highRate);
+    const shortcuts = {
+      StreamProfile.smart: kShortcutActionImageQualityBalanced,
+      StreamProfile.detail: kShortcutActionImageQualityBest,
+      StreamProfile.smooth: kShortcutActionImageQualityLow,
+    };
+    return _registerRadioMenuShortcuts(
+        ffi,
+        [
+          for (final mode in StreamProfile.values)
+            if (mode != StreamProfile.ultra || highRate)
+              TRadioMenu<String>(
+                child: Text(translate(mode.label)),
+                value: mode.name,
+                groupValue: current.name,
+                actionId: shortcuts[mode],
+                onChanged: (value) async {
+                  if (value == null) return;
+                  await bind.sessionPeerOption(
+                      sessionId: sid, name: streamProfileKey, value: mode.name);
+                  await bind.sessionSetImageQuality(
+                      sessionId: sid, value: mode.quality);
+                  if (mode == StreamProfile.custom) {
+                    customImageQualityDialog(sid, id, ffi);
+                  }
+                },
+              ),
+        ],
+        ownedActionIds: _kToolbarImageQualityActionIds);
+  }
   onChanged(String? value) async {
     if (value == null) return;
     await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);

@@ -562,6 +562,27 @@ class QualityMonitor extends StatelessWidget {
   final QualityMonitorModel qualityMonitorModel;
   QualityMonitor(this.qualityMonitorModel);
 
+  Iterable<Widget> _streamRows() sync* {
+    final stats = qualityMonitorModel.data.stream;
+    final pi = qualityMonitorModel.parent.target?.ffiModel.pi;
+    if (stats == null || pi == null) return;
+    yield _row(
+        translate(stats.direct ? 'Direct Connection' : 'Relay Connection'),
+        stats.transport);
+    yield _row(translate('Requested FPS'), stats.limit?.toString() ?? '-');
+    final index = pi.currentDisplay;
+    if (index < 0 || index >= pi.displays.length) return;
+    final screen = pi.displays[index];
+    if (screen.width > 0 && screen.height > 0) {
+      yield _row(translate('Resolution'), '${screen.width}×${screen.height}');
+    }
+    final sample = stats.sample(index);
+    final ms = sample?.decodeMs;
+    yield _row(translate('Queued frames'), sample?.queued.toString() ?? '-');
+    yield _row(translate('Frame processing'),
+        ms == null ? '-' : '${ms.toStringAsFixed(2)} ms');
+  }
+
   Widget _row(String info, String? value, {Color? rightColor}) {
     return Row(
       children: [
@@ -588,21 +609,28 @@ class QualityMonitor extends StatelessWidget {
           builder: (context, qualityMonitorModel, child) => qualityMonitorModel
                   .show
               ? Container(
-                  constraints: BoxConstraints(maxWidth: 200),
+                  constraints: BoxConstraints(maxWidth: 236),
                   padding: const EdgeInsets.all(8),
                   color: MyTheme.canvasColor.withAlpha(150),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
+                      ..._streamRows(),
+                      _row(translate('Receive rate'),
+                          qualityMonitorModel.data.speed ?? '-'),
+                      _row(translate('Render FPS'),
+                          qualityMonitorModel.data.fps ?? '-'),
                       _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
+                          translate('Network delay'),
+                          qualityMonitorModel.data.delay == null
+                              ? '-'
+                              : '${qualityMonitorModel.data.delay} ms',
                           rightColor: Colors.green),
-                      _row("Target Bitrate",
-                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                      _row(
+                          translate('Target bitrate'),
+                          qualityMonitorModel.data.targetBitrate == null
+                              ? '-'
+                              : '${qualityMonitorModel.data.targetBitrate} kbps'),
                       _row(
                           "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),

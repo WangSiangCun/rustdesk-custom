@@ -720,6 +720,7 @@ impl InvokeUiSession for FlutterHandler {
             "update_quality_status",
             &[
                 ("speed", &status.speed.map_or(NULL, |it| it)),
+                ("stream_stats", &status.stream_stats.unwrap_or_default()),
                 (
                     "fps",
                     &serde_json::ser::to_string(&status.fps).unwrap_or(NULL.to_owned()),

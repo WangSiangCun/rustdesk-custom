@@ -834,5 +834,18 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "啟用 Unicode 輸入"),
         ("unicode-input-tip", "擷取 KeePassXC 自動輸入等工具傳送的 Unicode 文字。需要使用輸入來源 1。"),
         ("Remote terminal access requires an active desktop session", "若要存取遠端終端機，必須有作用中的桌面工作階段"),
+        ("Smart mode", "智慧模式"),
+        ("Smooth mode", "流暢"),
+        ("Ultra smooth", "極致流暢"),
+        ("Quality first", "畫質優先"),
+        ("Weak network", "弱網路"),
+        ("Performance mode", "效能模式"),
+        ("Requested FPS", "請求幀率上限"),
+        ("Queued frames", "排隊幀數"),
+        ("Frame processing", "解碼處理"),
+        ("Receive rate", "接收速率"),
+        ("Render FPS", "渲染回呼幀率"),
+        ("Network delay", "網路延遲"),
+        ("Target bitrate", "目標位元率"),
     ].iter().cloned().collect();
 }

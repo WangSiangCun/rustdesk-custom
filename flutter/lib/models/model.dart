@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'stream_profile.dart';
 import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -3903,6 +3904,7 @@ class CursorModel with ChangeNotifier {
 }
 
 class QualityMonitorData {
+  StreamStats? stream;
   String? speed;
   String? fps;
   String? delay;
@@ -3945,19 +3947,23 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      // Delay-only events also contain empty strings: keep the last video sample.
+      if (evt['stream_stats'] != null && evt['stream_stats'] != '') {
+        _data.stream = StreamStats.parse(evt['stream_stats']);
+      }
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
       }
-      if (evt.containsKey('fps') && (evt['fps'] as String).isNotEmpty) {
+      if (evt.containsKey('fps') &&
+          evt['fps'] != '{}' &&
+          (evt['fps'] as String).isNotEmpty) {
         final fps = jsonDecode(evt['fps']) as Map<String, dynamic>;
         final pi = parent.target?.ffiModel.pi;
         if (pi != null) {
           final currentDisplay = pi.currentDisplay;
           if (currentDisplay != kAllDisplayValue) {
             final fps2 = fps[currentDisplay.toString()];
-            if (fps2 != null) {
-              _data.fps = fps2.toString();
-            }
+            _data.fps = fps2?.toString();
           } else if (fps.isNotEmpty) {
             final fpsList = [];
             for (var i = 0; i < pi.displays.length; i++) {

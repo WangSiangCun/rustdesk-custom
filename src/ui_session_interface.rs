@@ -498,10 +498,10 @@ impl<T: InvokeUiSession> Session<T> {
             self.send(Data::Message(msg));
         }
         if value != "custom" {
+            let target = self.lc.read().unwrap().stream_fps(&value);
             let custom_fps = *self.lc.read().unwrap().custom_fps.lock().unwrap();
-            if custom_fps.unwrap_or(30) != 30 {
-                // non custom quality use 30 fps
-                let msg = self.lc.write().unwrap().set_custom_fps(30, false);
+            if custom_fps.unwrap_or(30) != target {
+                let msg = self.lc.write().unwrap().set_custom_fps(target as i32, false);
                 self.send(Data::Message(msg));
             }
         }

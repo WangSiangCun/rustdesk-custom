@@ -269,6 +269,14 @@ struct UserData {
 }
 
 impl UserData {
+    fn initial_fps(&self) -> u32 {
+        if self.fps_cap() >= 60 {
+            30
+        } else {
+            INIT_FPS.min(self.fps_cap())
+        }
+    }
+
     // The frame rate this viewer asked for, from its custom or auto-adjust limit.
     fn fps_cap(&self) -> u32 {
         let mut fps = self.custom_fps.unwrap_or(FPS);
@@ -419,7 +427,11 @@ impl VideoQoS {
             return;
         }
         if let Some(user) = self.users.get_mut(&id) {
+            if fps > user.fps_cap() && user.delay.consecutive_bad_samples == 0 {
+                user.delay.startup_good_samples = 0;
+            }
             user.custom_fps = Some(fps);
+            self.adjust_fps();
         }
     }
 
@@ -492,11 +504,11 @@ impl VideoQoS {
             user.delay.add_delay(delay);
             let mut avg_delay = user.delay.avg_delay();
             avg_delay = avg_delay.max(10);
-            // Each viewer adapts from its own target, starts at INIT_FPS and is capped
+            // Each viewer adapts from its own target, starts at its warm-up rate and is capped
             // by its own limit.  The stream follows the slowest viewer in adjust_fps;
             // neither that minimum nor another viewer's limit feeds back into it.
             let user_cap = user.fps_cap();
-            let current_fps = user.delay.fps.unwrap_or(INIT_FPS.min(user_cap));
+            let current_fps = user.delay.fps.unwrap_or_else(|| user.initial_fps());
             let mut fps = current_fps;
 
             // Adaptive FPS adjustment based on network delay:
@@ -611,7 +623,7 @@ impl VideoQoS {
         let reference = match user.delay.stall_reference_fps {
             Some(reference) => reference,
             None => {
-                let reference = user.delay.fps.unwrap_or(INIT_FPS.min(user.fps_cap()));
+                let reference = user.delay.fps.unwrap_or_else(|| user.initial_fps());
                 user.delay.stall_reference_fps = Some(reference);
                 user.delay.on_reduction(reference);
                 reference
@@ -661,6 +673,13 @@ impl VideoQoS {
         } else {
             self.ratio = self.latest_quality().ratio();
         }
+    }
+
+    // Use the viewer ceiling, not the initial ramp or a transient congestion
+    // sample. Do not rebuild hardware sessions for every QoS adjustment.
+    #[cfg(any(all(windows, feature = "hwcodec"), test))]
+    pub(super) fn encoder_fps(&self) -> i32 {
+        self.highest_fps().max(FPS) as i32
     }
 
     #[inline]
@@ -818,21 +837,23 @@ impl VideoQoS {
     fn adjust_fps(&mut self) {
         let highest_fps = self.highest_fps();
         // Get minimum fps from all users
-        let mut fps = self
+        let fps = self
             .users
-            .iter()
-            .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
+            .values()
+            .map(|viewer| {
+                let start = viewer.initial_fps();
+                let target = viewer.delay.fps.unwrap_or(start);
+                if viewer
+                    .joined_at
+                    .is_some_and(|t| self.since(t).as_secs() < 1)
+                {
+                    target.min(start)
+                } else {
+                    target
+                }
+            })
             .min()
             .unwrap_or(INIT_FPS);
-
-        // Every viewer inside its first second keeps the stream at INIT_FPS to
-        // ensure stability; each viewer carries its own start-up clock.
-        if self.users.values().any(|u| {
-            u.joined_at
-                .is_some_and(|joined| self.since(joined).as_secs() < 1)
-        }) {
-            fps = fps.min(INIT_FPS);
-        }
 
         // Ensure fps stays within valid range
         self.fps = fps.clamp(MIN_FPS, highest_fps);
@@ -967,6 +988,54 @@ mod tests {
         );
         qos.user_network_delay(1, 10);
         assert_eq!(qos.fps(), FPS, "ordinary recovery can still reach the cap");
+    }
+
+    #[test]
+    fn raising_a_profile_reprobes_on_clean_replies() {
+        let mut q = VideoQoS::default();
+        q.on_connection_open(1);
+        q.user_custom_fps(1, 24);
+        for _ in 0..5 {
+            q.advance_ms(1000);
+            q.user_network_delay(1, 85);
+        }
+        assert_eq!(q.fps(), 24);
+        q.user_custom_fps(1, 120);
+        for _ in 0..6 {
+            q.advance_ms(1000);
+            q.user_network_delay(1, 85);
+        }
+        assert_eq!(q.fps(), 120);
+    }
+
+    #[test]
+    fn high_refresh_encoder_uses_request_not_the_startup_ramp() {
+        let mut q = VideoQoS::default();
+        q.on_connection_open(1);
+        q.user_custom_fps(1, 120);
+        assert_eq!(q.fps(), 30);
+        assert_eq!(q.encoder_fps(), 120);
+        q.user_custom_fps(1, 24);
+        assert!(q.fps() <= 24);
+        assert_eq!(q.encoder_fps(), 30);
+    }
+
+    #[test]
+    fn high_refresh_reaches_sixty_and_respects_slower_viewers() {
+        let mut q = VideoQoS::default();
+        q.on_connection_open(1);
+        q.user_custom_fps(1, 60);
+        assert_eq!(q.fps(), 30);
+        for _ in 0..2 {
+            q.advance_ms(1000);
+            q.user_network_delay(1, 85);
+        }
+        assert_eq!(q.fps(), 60);
+        q.on_connection_open(2);
+        q.user_custom_fps(2, 12);
+        assert_eq!(q.fps(), 12);
+        q.on_connection_close(2);
+        assert_eq!(q.fps(), 60);
     }
 
     mod adaptation;
