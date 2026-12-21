@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 use zeroize::Zeroizing;
 const DEVICE_PREFIX: &str = "/api/v1/desk/device/";
@@ -24,6 +24,7 @@ const STORE_DOMAIN: &[u8] = b"poolaidesk/local-identity/v1";
 pub enum Error {
     InvalidInput,
     Expired,
+    ClockSkew,
     Denied,
     Unauthorized,
     Transport,
@@ -50,9 +51,49 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+// Never take time from a peer. Advance a short-lived HTTPS sample using
+// monotonic time; the wall clock is only used to detect jumps or suspend.
+struct ServerClock {
+    seconds: i64,
+    received: Instant,
+    wall: SystemTime,
+}
+impl ServerClock {
+    fn sample(date: &str, elapsed: Duration) -> Result<Self> {
+        if elapsed > Duration::from_secs(3) || date.len() != 29 || !date.ends_with(" GMT") {
+            return Err(Error::Transport);
+        }
+        let seconds = chrono::DateTime::parse_from_rfc2822(date)
+            .map_err(|_| Error::Transport)?
+            .timestamp();
+        if seconds <= 0 {
+            return Err(Error::Transport);
+        }
+        Ok(Self {
+            seconds,
+            received: Instant::now(),
+            wall: SystemTime::now(),
+        })
+    }
+
+    fn fresh(&self, seconds: u64) -> bool {
+        let age = self.received.elapsed();
+        age < Duration::from_secs(seconds)
+            && self
+                .wall
+                .elapsed()
+                .is_ok_and(|wall| wall.max(age) - wall.min(age) < Duration::from_secs(2))
+    }
+
+    fn now(&self) -> i64 {
+        self.seconds + self.received.elapsed().as_secs() as i64
+    }
+}
+
+#[cfg(test)]
 fn now() -> Result<i64> {
     Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+        .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| Error::Protocol)?
         .as_secs() as i64)
 }
@@ -206,8 +247,8 @@ impl Identity {
         &self.device
     }
 
-    pub(crate) fn reapprove_incoming(&self) -> Result<Enrollment> {
-        if self.device.expires <= now()? {
+    pub(crate) fn reapprove_incoming(&self, at: i64) -> Result<Enrollment> {
+        if self.device.expires <= at {
             return Err(Error::Expired);
         }
         Enrollment::from_parts(
@@ -275,6 +316,7 @@ impl Identity {
             .unwrap_or(self.device.expires)
             .min(self.device.expires);
         PublicStatus {
+            server_time: at,
             account_name: self.device.account_name.clone(),
             incoming: logged_in && self.device.incoming && at < control_until,
             control_until,
@@ -441,6 +483,7 @@ fn storage_key(material: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
 
 #[derive(Serialize)]
 pub struct PublicStatus {
+    pub server_time: i64,
     pub account_name: String,
     pub incoming: bool,
     pub logged_in: bool,
@@ -489,7 +532,10 @@ impl Hello {
         decode::<32>(&self.nonce)?;
         decode::<32>(&self.binding)?;
         decode::<64>(&self.proof)?;
-        if self.expires <= at || self.expires > at + 30 {
+        if self.expires > at.saturating_add(30) {
+            return Err(Error::ClockSkew);
+        }
+        if self.expires <= at {
             return Err(Error::Expired);
         }
         Ok(())
@@ -553,6 +599,39 @@ impl CloudClient {
             .map_err(|_| Error::Transport)?;
         Ok(Self { base, client })
     }
+    async fn server_clock(&self) -> Result<ServerClock> {
+        let mut url = self.base.join("/health").map_err(|_| Error::InvalidInput)?;
+        url.query_pairs_mut()
+            .append_pair("clock", &encode(&random::<16>()?));
+        let started = Instant::now();
+        let response = self
+            .client
+            .get(url)
+            .header("Cache-Control", "no-cache, no-store")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        let headers = response.headers();
+        if response.status() != reqwest::StatusCode::OK
+            || headers.get_all("age").iter().any(|v| v != "0")
+            || headers.get_all("date").iter().count() != 1
+        {
+            return Err(Error::Transport);
+        }
+        let date = headers
+            .get("date")
+            .and_then(|h| h.to_str().ok())
+            .ok_or(Error::Transport)?;
+        let sample = ServerClock::sample(date, started.elapsed())?;
+        let value: serde_json::Value =
+            Self::decode(response).await.map_err(|_| Error::Transport)?;
+        if value.get("status").and_then(|v| v.as_str()) != Some("ok") {
+            return Err(Error::Transport);
+        }
+        Ok(sample)
+    }
+
     async fn decode<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
         let status = response.status().as_u16();
         if status == 401 {
@@ -637,14 +716,15 @@ impl CloudClient {
             .map_err(|_| Error::Protocol)?;
         Ok(Exchange::Approved(device))
     }
-    pub async fn signed(
+    async fn signed(
         &self,
+        at: i64,
         identity: &Identity,
         action: &str,
         input: &serde_json::Value,
     ) -> Result<serde_json::Value> {
         let body = serde_json::to_vec(input).map_err(|_| Error::InvalidInput)?;
-        let signed = identity.sign_request(&format!("{DEVICE_PREFIX}{action}"), &body, now()?)?;
+        let signed = identity.sign_request(&format!("{DEVICE_PREFIX}{action}"), &body, at)?;
         let mut request = self
             .client
             .post(

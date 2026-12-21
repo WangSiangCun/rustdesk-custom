@@ -2,7 +2,8 @@
 //! through this module. Only the signed native client can redeem enrollment.
 
 use super::{
-    now, CloudClient, Device, Enrollment, Error, Exchange, Hello, Identity, PublicStatus, Result,
+    CloudClient, Device, Enrollment, Error, Exchange, Hello, Identity, PublicStatus, Result,
+    ServerClock,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -102,6 +103,8 @@ struct DirectoryEntry {
 
 #[derive(Default)]
 pub struct DesktopAccount {
+    clock: Option<ServerClock>,
+    last_probe: Option<Instant>,
     pending: Option<Pending>,
     identity: Option<Identity>,
     incoming_blocked: bool,
@@ -122,11 +125,42 @@ pub struct ConnectionLease {
 }
 
 impl DesktopAccount {
-    pub fn restore(sealed: &str, host_secret: &[u8]) -> Result<Self> {
-        Ok(Self {
-            identity: Some(Identity::open(sealed, host_secret, now()?)?),
-            ..Self::default()
-        })
+    pub async fn sync_clock(&mut self, cloud: &CloudClient) -> Result<()> {
+        if self.clock.as_ref().is_some_and(|c| c.fresh(300)) {
+            return Ok(());
+        }
+        if self
+            .last_probe
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(15))
+            && self.clock.as_ref().is_some_and(|c| c.fresh(3600))
+        {
+            return Ok(());
+        }
+        self.last_probe = Some(Instant::now());
+        self.clock = Some(match cloud.server_clock().await {
+            Ok(sample) => sample,
+            // A transient probe outage must not tear down an active lease.
+            Err(Error::Transport) if self.clock.as_ref().is_some_and(|c| c.fresh(3600)) => {
+                return Ok(());
+            }
+            // Only the unauthenticated, idempotent clock probe may be retried.
+            Err(Error::Transport) => cloud.server_clock().await?,
+            Err(error) => return Err(error),
+        });
+        Ok(())
+    }
+
+    fn time(&self) -> Result<i64> {
+        self.clock
+            .as_ref()
+            .filter(|clock| clock.fresh(3600))
+            .map(ServerClock::now)
+            .ok_or(Error::Transport)
+    }
+
+    pub fn restore(&mut self, sealed: &str, host_secret: &[u8]) -> Result<()> {
+        self.identity = Some(Identity::open(sealed, host_secret, self.time()?)?);
+        Ok(())
     }
 
     pub fn seal(&self, host_secret: &[u8]) -> Result<Option<String>> {
@@ -204,7 +238,7 @@ impl DesktopAccount {
         // Check the deadline again after I/O; never adopt an expired transaction.
         self.expire();
         let pending = self.pending.take().ok_or(Error::Expired)?;
-        let at = now()?;
+        let at = self.time()?;
         if let Some(previous) = pending.previous {
             let current = self.identity.as_ref().ok_or(Error::Unauthorized)?.device();
             if current.session != previous.session
@@ -230,15 +264,17 @@ impl DesktopAccount {
 
     pub async fn current(&mut self, cloud: &CloudClient) -> Result<Option<PublicStatus>> {
         self.expire();
-        let Some(identity) = self.identity.as_mut() else {
+        let Some(identity) = self.identity.as_ref() else {
             return Ok(None);
         };
-        let renew = !self.incoming_blocked && identity.device().renewal_due(now()?);
+        let at = self.time()?;
+        let renew = !self.incoming_blocked && identity.device().renewal_due(at);
         let action = if renew { "renew" } else { "current" };
-        match cloud.signed(identity, action, &json!({})).await {
+        match cloud.signed(at, identity, action, &json!({})).await {
             Ok(response) => {
                 let device = serde_json::from_value(response).map_err(|_| Error::Protocol)?;
-                let at = now()?;
+                let at = self.time()?;
+                let identity = self.identity.as_mut().ok_or(Error::Unauthorized)?;
                 if renew {
                     identity.apply_renewal(device, at)?;
                 } else {
@@ -257,7 +293,9 @@ impl DesktopAccount {
     pub async fn devices(&mut self, cloud: &CloudClient) -> Result<DeviceDirectory> {
         self.expire();
         let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
-        let payload = cloud.signed(identity, "devices", &json!({})).await?;
+        let payload = cloud
+            .signed(self.time()?, identity, "devices", &json!({}))
+            .await?;
         serde_json::from_value(payload).map_err(|_| Error::Protocol)
     }
 
@@ -265,7 +303,10 @@ impl DesktopAccount {
         self.block_incoming();
         self.expire();
         if let Some(identity) = self.identity.as_ref() {
-            match cloud.signed(identity, "logout", &json!({})).await {
+            match cloud
+                .signed(self.time()?, identity, "logout", &json!({}))
+                .await
+            {
                 Ok(body) if body.get("ok").and_then(|ok| ok.as_bool()) == Some(true) => {}
                 Err(Error::Unauthorized) => {} // Server confirms this session is no longer valid.
                 Ok(_) => return Err(Error::Protocol),
@@ -284,17 +325,17 @@ impl DesktopAccount {
         if self.incoming_allowed() && identity.device().approval_id.is_some() {
             return Err(Error::Denied);
         }
-        let enrollment = identity.reapprove_incoming()?;
+        let enrollment = identity.reapprove_incoming(self.time()?)?;
         let previous = identity.device().clone();
         self.start(cloud, enrollment, Some(previous)).await
     }
 
     pub fn incoming_allowed(&self) -> bool {
         !self.incoming_blocked
-            && self
-                .identity
-                .as_ref()
-                .is_some_and(|identity| now().is_ok_and(|at| identity.public_status(at).incoming))
+            && self.identity.as_ref().is_some_and(|identity| {
+                self.time()
+                    .is_ok_and(|at| identity.public_status(at).incoming)
+            })
     }
 
     fn block_incoming(&mut self) {
@@ -313,13 +354,16 @@ impl DesktopAccount {
     pub async fn disable_incoming(&mut self, cloud: &CloudClient) -> Result<Option<PublicStatus>> {
         self.block_incoming();
         self.expire();
-        let Some(identity) = self.identity.as_mut() else {
+        let Some(identity) = self.identity.as_ref() else {
             return Ok(None);
         };
         if !identity.device().incoming {
-            return Ok(self.status(now()?));
+            return Ok(self.status(self.time()?));
         }
-        match cloud.signed(identity, "disable", &json!({})).await {
+        match cloud
+            .signed(self.time()?, identity, "disable", &json!({}))
+            .await
+        {
             Ok(body) if body.get("ok").and_then(|value| value.as_bool()) == Some(true) => {}
             Err(Error::Unauthorized) => {
                 self.identity = None;
@@ -346,7 +390,7 @@ impl DesktopAccount {
             return Err(Error::Denied);
         }
         let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
-        identity.hello(channel_binding, now()?)
+        identity.hello(channel_binding, self.time()?)
     }
 
     pub async fn claim_for(
@@ -355,21 +399,21 @@ impl DesktopAccount {
         hello: &Hello,
         channel_binding: [u8; 32],
     ) -> Result<ConnectionClaim> {
-        hello.require_binding(channel_binding, now()?)?;
+        let at = self.time()?;
+        hello.require_binding(channel_binding, at)?;
         let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
-        let at = now()?;
         if identity.public_status(at).control_until <= at {
             return Err(Error::Expired);
         }
         let issued = cloud
-            .signed(identity, "issue", &json!({"hello":hello}))
+            .signed(at, identity, "issue", &json!({"hello":hello}))
             .await?;
         let grant = issued
             .get("grant")
             .and_then(|v| v.as_str())
             .ok_or(Error::Protocol)?;
 
-        let proof = identity.claim(grant, hello, now()?)?;
+        let proof = identity.claim(grant, hello, self.time()?)?;
         Ok(ConnectionClaim {
             grant: grant.into(),
             proof,
@@ -386,11 +430,13 @@ impl DesktopAccount {
         if !self.incoming_allowed() {
             return Err(Error::Denied);
         }
-        hello.require_binding(channel_binding, now()?)?;
+        let at = self.time()?;
+        hello.require_binding(channel_binding, at)?;
         let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
-        hello.verify(identity.device(), now()?)?;
+        hello.verify(identity.device(), at)?;
         let redeemed = cloud
             .signed(
+                at,
                 identity,
                 "redeem",
                 &json!({"hello":hello,"grant":claim.grant,"proof":claim.proof}),
@@ -420,7 +466,12 @@ impl DesktopAccount {
             return Err(Error::Denied);
         }
         let checked = cloud
-            .signed(identity, "check", &json!({"lease":&*lease.token}))
+            .signed(
+                self.time()?,
+                identity,
+                "check",
+                &json!({"lease":&*lease.token}),
+            )
             .await?;
         if checked.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(Error::Protocol);
@@ -439,7 +490,7 @@ impl DesktopAccount {
         if self
             .identity
             .as_ref()
-            .is_some_and(|i| now().map_or(true, |at| !i.public_status(at).logged_in))
+            .is_some_and(|i| self.time().is_ok_and(|at| !i.public_status(at).logged_in))
         {
             self.identity = None;
         }
@@ -449,8 +500,59 @@ impl DesktopAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{encode, hex};
+    use crate::{encode, hex, now};
     use sha2::{Digest, Sha256};
+
+    fn test_clock() -> ServerClock {
+        ServerClock {
+            seconds: now().unwrap(),
+            received: Instant::now(),
+            wall: std::time::SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn both_peers_use_https_time_even_when_the_wall_clock_is_wrong() {
+        let (mut account, mut device) = fixture(true);
+        let sample =
+            ServerClock::sample("Mon, 21 Dec 2026 07:20:15 GMT", Duration::from_millis(214))
+                .unwrap();
+        let at = sample.seconds;
+        device.expires = at + 3600;
+        account.clock = Some(sample);
+        account.accept(device).unwrap();
+        let hello = account.offer([2; 32]).unwrap();
+        let sender =
+            ServerClock::sample("Mon, 21 Dec 2026 07:20:15 GMT", Duration::from_millis(231))
+                .unwrap();
+        assert_eq!(
+            hello.require_binding([2; 32], at - 6),
+            Err(Error::ClockSkew)
+        );
+        assert!(hello.require_binding([2; 32], sender.now()).is_ok());
+        assert_eq!(
+            hello.require_binding([2; 32], hello.expires),
+            Err(Error::Expired)
+        );
+        assert_eq!(hello.require_binding([3; 32], at), Err(Error::Denied));
+    }
+
+    #[test]
+    fn clocks_require_a_fresh_sample_after_suspend_or_a_clock_jump() {
+        let mut clock = test_clock();
+        assert!(clock.fresh(300));
+        clock.wall -= Duration::from_secs(120);
+        assert!(!clock.fresh(300));
+        clock.received -= Duration::from_secs(120);
+        assert!(clock.fresh(300));
+        assert!(!clock.fresh(60));
+        clock.wall += Duration::from_secs(240);
+        assert!(!clock.fresh(300));
+        assert!(ServerClock::sample("invalid", Duration::ZERO).is_err());
+        assert!(
+            ServerClock::sample("Mon, 21 Dec 2026 07:20:15 GMT", Duration::from_secs(4)).is_err()
+        );
+    }
 
     fn fixture(incoming: bool) -> (DesktopAccount, Device) {
         let e = Enrollment::from_parts(
@@ -485,6 +587,8 @@ mod tests {
         };
         (
             DesktopAccount {
+                clock: Some(test_clock()),
+                last_probe: None,
                 pending: Some(pending),
                 identity: None,
                 incoming_blocked: false,
@@ -539,7 +643,7 @@ mod tests {
         let (mut account, signed_in) = fixture(false);
         account.accept(signed_in.clone()).unwrap();
         let old = account.identity.as_ref().unwrap();
-        let request = old.reapprove_incoming().unwrap();
+        let request = old.reapprove_incoming(now().unwrap()).unwrap();
         assert!(request.request().incoming);
         assert_eq!(request.request().public_key, signed_in.public_key);
         account.pending = Some(Pending {
@@ -581,7 +685,7 @@ mod tests {
             .identity
             .as_ref()
             .unwrap()
-            .reapprove_incoming()
+            .reapprove_incoming(now().unwrap())
             .unwrap();
         assert_eq!(enrollment.request().name, platform_name());
         assert!(!account.incoming_allowed());
@@ -646,9 +750,13 @@ mod tests {
         let (mut account, _, approved) = reapproval_fixture();
         account.accept(approved).unwrap();
         let sealed = account.seal(&[7; 64]).unwrap().unwrap();
-        let restored = DesktopAccount::restore(&sealed, &[7; 64]).unwrap();
+        let mut restored = DesktopAccount {
+            clock: Some(test_clock()),
+            ..Default::default()
+        };
+        restored.restore(&sealed, &[7; 64]).unwrap();
         assert!(restored.offer([3; 32]).is_ok());
-        assert!(DesktopAccount::restore(&sealed, &[8; 64]).is_err());
+        assert!(restored.restore(&sealed, &[8; 64]).is_err());
         account.block_incoming();
         assert!(account.seal(&[7; 64]).unwrap().is_none());
         assert!(DesktopAccount::default().seal(&[7; 64]).unwrap().is_none());

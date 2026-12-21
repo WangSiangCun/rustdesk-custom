@@ -156,7 +156,8 @@ pub async fn attach_claim(
         .map_err(|_| "本机账号服务无响应，请检查服务状态后重试")?;
     if let Some(reason) = response.0.get("reason").and_then(Value::as_str) {
         return Err(match reason {
-            "expired" => "互联凭证已过期，请刷新设备列表并检查两端授权",
+            "clock_skew" => "两端时间不一致，请更新两端客户端并重新连接",
+            "expired" => "本次连接凭证已过期，请重新连接。如果仍失败，请检查登录状态",
             "denied" => "同账号验证未通过，请检查两端登录账号和互联授权",
             _ => "账号服务暂时不可用，请检查网络后重试",
         });

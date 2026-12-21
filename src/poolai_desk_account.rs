@@ -76,6 +76,7 @@ fn public_result(result: Reply) -> Value {
         Ok(_) => json!({"state":"error","reason":"unavailable"}),
         Err(error) => json!({"state":"error","reason":match error {
             Error::Expired => "expired",
+            Error::ClockSkew => "clock_skew",
             Error::Denied | Error::Unauthorized => "denied",
             _ => "unavailable",
         }}),
@@ -194,24 +195,8 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
         return;
     };
     let secret = Config::get_key_pair().0;
-    let mut account =
-        DesktopAccount::restore(&Config::get_option(STORE_KEY), &secret).unwrap_or_default();
-    match runtime.block_on(account.current(&cloud)) {
-        Ok(Some(status)) => {
-            ACCESS.verified_refresh(&status);
-            // Startup may rotate the login before the first UI poll.
-            if status.renewable && !ACCESS.blocked() {
-                if let Ok(Some(sealed)) = account.seal(&secret) {
-                    Config::set_option(STORE_KEY.into(), sealed);
-                }
-            }
-        },
-        Ok(None) => ACCESS.block(),
-        // An unavailable network is not a logout. Keep the sealed identity
-        // for retry, without granting incoming access on an unverified state.
-        Err(Error::Transport) => {}
-        Err(_) => ACCESS.block(),
-    }
+    let mut account = DesktopAccount::default();
+    let mut saved = Some(Config::get_option(STORE_KEY));
     let cancellation = CANCELLATION.get_or_init(ApprovalCancellation::default);
     let mut active_generation = cancellation.generation();
     while let Ok((command, generation, reply)) = receive.recv() {
@@ -219,6 +204,45 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
         if active_generation != current_generation {
             account.cancel();
             active_generation = current_generation;
+        }
+        // Calibrate before opening a sealed identity: a wrong wall clock must
+        // not discard a valid login. On a network failure retry the same blob.
+        let initial_signed_out = saved.as_ref().is_some_and(String::is_empty)
+            && matches!(command, Command::Public(PublicRequest::Current) | Command::Offer(_));
+        if !initial_signed_out && !matches!(command, Command::Public(PublicRequest::Cancel)) {
+            if let Err(error) = runtime.block_on(account.sync_clock(&cloud)) {
+                // A local revocation takes effect even when the probe is offline.
+                if matches!(
+                    command,
+                    Command::Public(PublicRequest::Logout | PublicRequest::DisableIncoming)
+                ) {
+                    saved = None;
+                    account = DesktopAccount::default();
+                    ACCESS.block();
+                }
+                let _ = reply.send(Err(error));
+                continue;
+            }
+            if let Some(sealed) = saved.take() {
+                if !sealed.is_empty() {
+                    match account.restore(&sealed, &secret) {
+                        Ok(()) => {}
+                        Err(Error::Transport) => {
+                            saved = Some(sealed);
+                            let _ = reply.send(Err(Error::Transport));
+                            continue;
+                        }
+                        Err(_) => ACCESS.block(),
+                    }
+                }
+                // A Current command already performs the verified refresh below.
+                if !matches!(
+                    command,
+                    Command::Public(PublicRequest::Current | PublicRequest::Logout | PublicRequest::DisableIncoming)
+                ) {
+                    refresh_restored_account(&runtime, &mut account, &cloud, &secret);
+                }
+            }
         }
         let approval = matches!(
             command,
@@ -275,6 +299,30 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
         }
     }
 }
+fn refresh_restored_account(
+    runtime: &tokio::runtime::Runtime,
+    account: &mut DesktopAccount,
+    cloud: &CloudClient,
+    secret: &[u8],
+) {
+    match runtime.block_on(account.current(cloud)) {
+        Ok(Some(status)) => {
+            ACCESS.verified_refresh(&status);
+            // Startup may rotate the login before the first UI poll.
+            if status.renewable && !ACCESS.blocked() {
+                if let Ok(Some(sealed)) = account.seal(secret) {
+                    Config::set_option(STORE_KEY.into(), sealed);
+                }
+            }
+        },
+        Ok(None) => ACCESS.block(),
+        // An unavailable network is not a logout. Keep the sealed identity
+        // for retry, without granting incoming access on an unverified state.
+        Err(Error::Transport) => {}
+        Err(_) => ACCESS.block(),
+    }
+}
+
 async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudClient) -> Reply {
     let value = match command {
         Command::Public(PublicRequest::Begin) => {

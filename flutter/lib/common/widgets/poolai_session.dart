@@ -14,9 +14,10 @@ class DeskSession {
   List<Map<String, dynamic>>? devices;
   int _epoch = 0;
   Timer? _expiry;
+  final _elapsed = Stopwatch()..start();
   int? _deadline, _controlUntil;
   bool get controlExpired => _controlUntil != null &&
-      DateTime.now().millisecondsSinceEpoch >= _controlUntil!;
+      _elapsed.elapsedMilliseconds >= _controlUntil!;
 
   String loginMethodFor(String id) => devices?.any((device) =>
       device['remote_id'] == id && device['current'] != true &&
@@ -51,7 +52,7 @@ class DeskSession {
 
   bool expireIfDue() {
     final deadline = _deadline;
-    if (deadline == null || DateTime.now().millisecondsSinceEpoch < deadline)
+    if (deadline == null || _elapsed.elapsedMilliseconds < deadline)
       return false;
     ++_epoch;
     _clear();
@@ -131,13 +132,20 @@ class DeskSession {
             _clear();
             throw const FormatException();
           }
-          _deadline = expires * 1000;
+          // Older native hosts omit server_time. Convert absolute timestamps
+          // once so subsequent wall-clock changes cannot sign the UI out.
+          final serverTime = status['server_time'];
+          final reference = serverTime is int && serverTime > 0
+              ? serverTime * 1000
+              : DateTime.now().millisecondsSinceEpoch;
+          final offset = _elapsed.elapsedMilliseconds - reference;
+          _deadline = expires * 1000 + offset;
           if (expireIfDue()) return;
           _expiry?.cancel();
           _expiry = Timer(
               Duration(
                   milliseconds:
-                      _deadline! - DateTime.now().millisecondsSinceEpoch),
+                      _deadline! - _elapsed.elapsedMilliseconds),
               expireIfDue);
           // Keep the current directory during periodic refresh so a click in
           // Recent/Favorites cannot fall back to a password mid-refresh.
@@ -145,7 +153,7 @@ class DeskSession {
           account = name;
           initialized = true;
           final until = status['control_until'];
-          _controlUntil = until is int && until <= expires ? until * 1000 : null;
+          _controlUntil = until is int && until <= expires ? until * 1000 + offset : null;
           incoming = status['incoming'] == true && !controlExpired;
           renewable = incoming && status['renewable'] == true;
           pendingKey = null;

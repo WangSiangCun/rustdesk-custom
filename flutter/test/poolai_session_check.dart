@@ -60,6 +60,12 @@ Future<void> main() async {
   responses['current']!['status']['renewable'] = true;
   await session.run('current');
   assert(session.renewable && session.incoming);
+  // The local clock can be far ahead of a valid server-side login.
+  responses['current']!['status'].addAll({
+    'server_time': 1000, 'expires': 4600, 'control_until': 1600,
+  });
+  await session.run('current');
+  assert(session.incoming && !session.expireIfDue() && !session.controlExpired);
   responses['current']!['status']['control_until'] = 1;
   await session.run('current');
   assert(session.controlExpired && !session.renewable && !session.incoming && session.account == 'test');
