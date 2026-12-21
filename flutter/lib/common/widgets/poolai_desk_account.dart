@@ -33,8 +33,9 @@ final _session = DeskSession(
 bool get hasDeskAccount => _session.account != null;
 
 // A directory entry selects a login flow, never authorizes a session.
-String? deskLoginMethod(String id) {
-  final method = _session.loginMethodFor(id);
+Future<String?> deskLoginMethod(String id) async {
+  final method = await _session.resolveLoginMethod(id);
+  if (method == null) return null;
   if (method.isNotEmpty && _session.controlExpired) {
     deskDialog();
     return null;
@@ -419,12 +420,13 @@ class PoolAIDeskAccount extends StatelessWidget {
                                   fontSize: 21,
                                   fontWeight: FontWeight.w600,
                                   color: Colors.white)),
-                          if (!signed) const Text('使用中转站账号登录。电脑默认开启同账号免确认互联，请在浏览器中确认本机授权。'),
+                          if (!signed && s.pendingKey == null)
+                            const Text('使用中转站账号登录。电脑登录时默认申请同账号免确认，授权有效期间首次连接也无需对方接受。'),
                           if (signed) ...[
                             const SizedBox(height: 12),
                             Row(children: [
                               const Expanded(
-                                  child: Text('我的设备  /  已授权',
+                                  child: Text('我的设备',
                                       style: TextStyle(color: _mint))),
                               IconButton(
                                   tooltip: '刷新设备',
@@ -446,29 +448,40 @@ class PoolAIDeskAccount extends StatelessWidget {
                                         if (label.title != label.system) label.system,
                                         d['remote_id'],
                                       ].join(' · ')),
-                                      trailing: Text(deskDeviceAccess(d)),
+                                      trailing: d['current'] == true
+                                          ? null
+                                          : Text(deskDeviceAccess(d)),
                                     );
                                   }),
                             if (s.truncated) const Text('仅显示最近授权的 64 台设备'),
-                            if (isDesktop && s.controlExpired)
-                              const Text('登录仍有效，互联授权已到期。请重新登录，或在下方重新开启免确认并完成授权。',
-                                  style: TextStyle(color: _mint)),
-                            if (isDesktop)
-                              SwitchListTile.adaptive(
-                                  contentPadding: EdgeInsets.zero,
-                                  value: s.incoming && !s.controlExpired,
-                                  title: const Text('允许同账号设备免确认连接本机'),
-                                  subtitle:
-                                      const Text('两端设备授权有效且同账号验证通过，首次连接也无需点接受。可随时关闭。'),
-                                  onChanged: s.busy
-                                      ? null
-                                      : (v) => s.run(v
-                                          ? 'enable-incoming'
-                                          : 'disable-incoming')),
+                            if (isDesktop && s.pendingKey == null)
+                              if (s.controlExpired) ...[
+                                const Text('本机免确认已过期，账号仍在线。',
+                                    style: TextStyle(color: _mint)),
+                                OutlinedButton(
+                                    onPressed: s.busy
+                                        ? null
+                                        : () => s.run('enable-incoming'),
+                                    child: const Text('重新授权本机')),
+                              ] else
+                                SwitchListTile.adaptive(
+                                    contentPadding: EdgeInsets.zero,
+                                    value: s.incoming,
+                                    title: const Text('允许同账号设备免确认连接本机'),
+                                    subtitle: Text(s.incoming
+                                        ? '同账号设备验证通过后可直接连接，首次也无需点接受。'
+                                        : '已关闭。连接本机时需要手动接受。'),
+                                    onChanged: s.busy
+                                        ? null
+                                        : (v) => s.run(v
+                                            ? 'enable-incoming'
+                                            : 'disable-incoming')),
                           ],
                           const SizedBox(height: 14),
                           if (s.pendingKey != null) ...[
-                            const Text('请在浏览器核对设备公钥并确认'),
+                            const Text('等待浏览器确认',
+                                style: TextStyle(color: _mint)),
+                            const Text('请在浏览器核对本机公钥并确认，完成后这里会自动更新。'),
                             SelectableText(s.pendingKey!),
                             TextButton(
                                 onPressed: s.cancel, child: const Text('取消授权'))

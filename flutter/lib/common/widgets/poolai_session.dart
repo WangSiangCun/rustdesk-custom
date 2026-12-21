@@ -21,6 +21,24 @@ class DeskSession {
       device['remote_id'] == id && device['current'] != true &&
       device['incoming'] == true) == true ? 'poolai-account' : '';
 
+  // A peer may have finished enrollment since the last directory refresh.
+  // Recheck a negative entry, never infer permission from device membership.
+  Future<String?> resolveLoginMethod(String id) async {
+    if (account == null || expireIfDue()) return null;
+    final method = loginMethodFor(id);
+    if (method.isNotEmpty) return method;
+    if (devices != null &&
+        !devices!.any((d) => d['remote_id'] == id && d['current'] != true)) {
+      return '';
+    }
+    final refresh = busy ? _sync : run('current');
+    if (refresh == null) return null;
+    final epoch = _epoch;
+    await refresh;
+    if (epoch != _epoch || account == null || expireIfDue()) return null;
+    return loginMethodFor(id);
+  }
+
   void _clear() {
     _expiry?.cancel();
     _deadline = _controlUntil = null;
@@ -56,8 +74,15 @@ class DeskSession {
     changed();
   }
 
-  Future<void> run(String action) async {
-    if (busy) return;
+  Future<void>? _sync;
+  Future<void> run(String action) {
+    if (busy) return Future.value();
+    final work = _run(action);
+    _sync = action == 'current' || action == 'begin' ? work : null;
+    return work;
+  }
+
+  Future<void> _run(String action) async {
     final epoch = ++_epoch;
     busy = true;
     error = null;

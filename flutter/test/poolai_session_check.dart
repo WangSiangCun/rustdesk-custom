@@ -52,6 +52,10 @@ Future<void> main() async {
   assert(session.loginMethodFor('123').isEmpty);
   assert(session.loginMethodFor('789').isEmpty);
   assert(session.loginMethodFor('999').isEmpty);
+  responses['devices']!['directory']['devices'][2] =
+      {'current': false, 'remote_id': '789', 'incoming': true};
+  assert(await session.resolveLoginMethod('789') == 'poolai-account');
+  assert(await session.resolveLoginMethod('999') == '');
   assert(!session.controlExpired);
   responses['current']!['status']['control_until'] = 1;
   await session.run('current');
@@ -62,6 +66,7 @@ Future<void> main() async {
   assert(session.account == 'test' && session.error != null);
   await session.run('logout');
   assert(session.loginMethodFor('456').isEmpty && !session.controlExpired);
+  assert(await session.resolveLoginMethod('789') == null);
   assert(
       session.devices == null && session.account == null && !session.incoming);
   responses['current'] = {

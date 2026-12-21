@@ -2589,7 +2589,7 @@ connectMainDesktop(String id,
   } else {
     if (isPoolDesk && loginMethod.isEmpty && (password ?? '').isEmpty &&
         (connToken ?? '').isEmpty && isSharedPassword != true) {
-      final method = deskLoginMethod(id);
+      final method = await deskLoginMethod(id);
       if (method == null) return;
       loginMethod = method;
     }
