@@ -56,10 +56,13 @@ Future<void> main() async {
       {'current': false, 'remote_id': '789', 'incoming': true};
   assert(await session.resolveLoginMethod('789') == 'poolai-account');
   assert(await session.resolveLoginMethod('999') == '');
-  assert(!session.controlExpired);
+  assert(!session.controlExpired && !session.renewable);
+  responses['current']!['status']['renewable'] = true;
+  await session.run('current');
+  assert(session.renewable && session.incoming);
   responses['current']!['status']['control_until'] = 1;
   await session.run('current');
-  assert(session.controlExpired && !session.incoming && session.account == 'test');
+  assert(session.controlExpired && !session.renewable && !session.incoming && session.account == 'test');
   assert(session.devices!.first['incoming'] == false);
   responses['current'] = {'state': 'error', 'reason': 'unavailable'};
   await session.run('current');

@@ -233,11 +233,17 @@ impl DesktopAccount {
         let Some(identity) = self.identity.as_mut() else {
             return Ok(None);
         };
-        match cloud.signed(identity, "current", &json!({})).await {
+        let renew = !self.incoming_blocked && identity.device().renewal_due(now()?);
+        let action = if renew { "renew" } else { "current" };
+        match cloud.signed(identity, action, &json!({})).await {
             Ok(response) => {
                 let device = serde_json::from_value(response).map_err(|_| Error::Protocol)?;
                 let at = now()?;
-                identity.apply_current(device, at)?;
+                if renew {
+                    identity.apply_renewal(device, at)?;
+                } else {
+                    identity.apply_current(device, at)?;
+                }
                 Ok(self.status(at))
             }
             Err(Error::Unauthorized) => {
@@ -275,7 +281,7 @@ impl DesktopAccount {
     pub async fn begin_incoming(&mut self, cloud: &CloudClient) -> Result<BrowserApproval> {
         self.expire();
         let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
-        if self.incoming_allowed() {
+        if self.incoming_allowed() && identity.device().approval_id.is_some() {
             return Err(Error::Denied);
         }
         let enrollment = identity.reapprove_incoming()?;
@@ -397,7 +403,7 @@ impl DesktopAccount {
         super::decode::<32>(lease)?;
         Ok(ConnectionLease {
             token: Zeroizing::new(lease.to_owned()),
-            local_session: Zeroizing::new(identity.device().session.clone()),
+            local_session: Zeroizing::new(identity.device().enrollment().to_owned()),
         })
     }
 
@@ -410,7 +416,7 @@ impl DesktopAccount {
             return Err(Error::Denied);
         }
         let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
-        if identity.device().session != *lease.local_session {
+        if identity.device().enrollment() != lease.local_session.as_str() {
             return Err(Error::Denied);
         }
         let checked = cloud
@@ -467,6 +473,7 @@ mod tests {
             session: encode(&[8; 32]),
             revision: 1,
             expires: now().unwrap() + 2400,
+            approval_id: None,
             control_until: None,
             incoming,
         };

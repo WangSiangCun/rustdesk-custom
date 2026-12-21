@@ -469,13 +469,19 @@ class PoolAIDeskAccount extends StatelessWidget {
                                     value: s.incoming,
                                     title: const Text('允许同账号设备免确认连接本机'),
                                     subtitle: Text(s.incoming
-                                        ? '同账号设备验证通过后可直接连接，首次也无需点接受。'
+                                        ? (s.renewable
+                                            ? '登录有效时自动续期。同账号设备首次连接也无需点接受。'
+                                            : '当前为限时登录。升级后可自动续期。')
                                         : '已关闭。连接本机时需要手动接受。'),
                                     onChanged: s.busy
                                         ? null
                                         : (v) => s.run(v
                                             ? 'enable-incoming'
                                             : 'disable-incoming')),
+                            if (isDesktop && s.pendingKey == null && s.incoming && !s.renewable && !s.controlExpired)
+                              OutlinedButton(
+                                  onPressed: s.busy ? null : () => s.run('upgrade-login'),
+                                  child: const Text('在浏览器确认并保持登录')),
                           ],
                           const SizedBox(height: 14),
                           if (s.pendingKey != null) ...[

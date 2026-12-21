@@ -66,6 +66,8 @@ fn valid_peer(s: &str) -> bool {
 // No Debug: device session metadata must not accidentally become a UI/log object.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Device {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
     pub id: String,
     pub public_key: String,
     pub account_id: i64,
@@ -158,6 +160,20 @@ pub struct Identity {
     seed: Zeroizing<[u8; 32]>,
     device: Device,
 }
+impl Device {
+    pub(crate) fn enrollment(&self) -> &str {
+        self.approval_id.as_deref().unwrap_or(&self.session)
+    }
+
+    pub(crate) fn renewal_due(&self, at: i64) -> bool {
+        self.approval_id.is_some()
+            && self.incoming
+            && self.control_until.is_none()
+            && self.expires > at
+            && self.expires <= at.saturating_add(7 * 86400)
+    }
+}
+
 impl Identity {
     pub fn from_approved(seed: [u8; 32], device: Device, at: i64) -> Result<Self> {
         let key = SigningKey::from_bytes(&seed);
@@ -172,6 +188,12 @@ impl Identity {
             return Err(Error::Denied);
         }
         decode::<32>(&device.session)?;
+        if let Some(approval) = &device.approval_id {
+            decode::<32>(approval)?;
+            if approval == &device.session || device.control_until.is_some() {
+                return Err(Error::Denied);
+            }
+        }
         if device.expires <= at || device.expires > at.saturating_add(30 * 86400 + 30) {
             return Err(Error::Expired);
         }
@@ -207,6 +229,7 @@ impl Identity {
             || device.public_key != old.public_key
             || device.account_id != old.account_id
             || device.account_version != old.account_version
+            || device.approval_id != old.approval_id
             || device.session != old.session
             || device.remote_id != old.remote_id
             || device.expires != old.expires
@@ -223,6 +246,27 @@ impl Identity {
         Ok(())
     }
 
+    // The regular current response cannot extend a login or change credentials.
+    // Rotation is only accepted on the dedicated signed renewal path.
+    pub(crate) fn apply_renewal(&mut self, device: Device, at: i64) -> Result<()> {
+        let old = &self.device;
+        if !old.renewal_due(at)
+            || device.approval_id != old.approval_id
+            || device.account_id != old.account_id
+            || device.account_version != old.account_version
+            || device.remote_id != old.remote_id
+            || device.revision != old.revision
+            || !device.incoming
+            || device.control_until.is_some()
+            || device.expires < old.expires
+            || (device.expires > old.expires) != (device.session != old.session)
+        {
+            return Err(Error::Denied);
+        }
+        *self = Self::from_approved(*self.seed, device, at)?;
+        Ok(())
+    }
+
     pub(crate) fn public_status(&self, at: i64) -> PublicStatus {
         let logged_in = at < self.device.expires;
         let control_until = self
@@ -235,6 +279,7 @@ impl Identity {
             incoming: logged_in && self.device.incoming && at < control_until,
             control_until,
             logged_in,
+            renewable: self.device.approval_id.is_some() && self.device.incoming,
             expires: self.device.expires,
         }
     }
@@ -254,23 +299,37 @@ impl Identity {
         }
         if !matches!(
             path.strip_prefix(DEVICE_PREFIX),
-            Some("current" | "devices" | "logout" | "disable" | "issue" | "redeem" | "check")
+            Some(
+                "renew"
+                    | "current"
+                    | "devices"
+                    | "logout"
+                    | "disable"
+                    | "issue"
+                    | "redeem"
+                    | "check"
+            )
         ) || body.len() > 16384
             || serde_json::from_slice::<serde_json::Value>(body).is_err()
         {
             return Err(Error::InvalidInput);
         }
+        let credential = match path.strip_prefix(DEVICE_PREFIX) {
+            Some("renew") if !self.device.renewal_due(at) => return Err(Error::Denied),
+            Some("renew" | "disable" | "logout") => self.device.enrollment(),
+            _ => &self.device.session,
+        };
         decode::<32>(nonce)?;
         let stamp = at.to_string();
         let message = format!(
             "poolaidesk/http/v2\nPOST\n{path}\n{}\n{stamp}\n{nonce}\n{}",
-            self.device.session,
+            credential,
             hex(&Sha256::digest(body))
         );
         let key = SigningKey::from_bytes(&self.seed);
         let headers = BTreeMap::from([
             ("X-PoolAI-Device".to_owned(), self.device.id.clone()),
-            ("X-PoolAI-Session".to_owned(), self.device.session.clone()),
+            ("X-PoolAI-Session".to_owned(), credential.to_owned()),
             ("X-PoolAI-Time".to_owned(), stamp),
             ("X-PoolAI-Nonce".to_owned(), nonce.to_owned()),
             (
@@ -385,6 +444,7 @@ pub struct PublicStatus {
     pub account_name: String,
     pub incoming: bool,
     pub logged_in: bool,
+    pub renewable: bool,
     pub control_until: i64,
     pub expires: i64,
 }
@@ -564,6 +624,7 @@ impl CloudClient {
                     .map_err(|_| Error::InvalidInput)?,
             )
             .header("X-PoolAI-Login", "persistent-v1")
+            .header("X-PoolAI-Renewal", "signed-v1")
             .json(&serde_json::json!({"request_id":id,"verifier":&*enrollment.verifier}))
             .send()
             .await
@@ -619,6 +680,7 @@ mod tests {
                 session: encode(&[9; 32]),
                 revision: 1,
                 expires: 4600,
+                approval_id: None,
                 control_until: None,
                 incoming,
             },
@@ -626,6 +688,47 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn rotation_requires_live_browser_approval_and_device_binding() {
+        let mut id = identity(true);
+        let mut login = id.device().clone();
+        login.approval_id = Some(encode(&[3; 32]));
+        assert!(id.apply_current(login.clone(), 1001).is_err());
+        assert!(id.apply_renewal(login.clone(), 1001).is_err());
+        id = Identity::from_approved([7; 32], login.clone(), 1000).unwrap();
+        let path = "/api/v1/desk/device/renew";
+        let signed = id.sign_request(path, b"{}", 1100).unwrap();
+        assert_eq!(signed.headers["X-PoolAI-Session"], login.enrollment());
+        assert_ne!(signed.headers["X-PoolAI-Session"], login.session);
+        let mut next = login.clone();
+        next.expires = 1100 + 30 * 86400;
+        assert!(id.apply_renewal(next.clone(), 1100).is_err());
+        next.session = encode(&[4; 32]);
+        assert!(id.apply_current(next.clone(), 1100).is_err());
+        assert!(id.apply_renewal(next.clone(), 4600).is_err());
+        for mutate in [
+            |d: &mut Device| d.approval_id = None,
+            |d: &mut Device| d.account_id += 1,
+            |d: &mut Device| d.account_version += 1,
+            |d: &mut Device| d.revision += 1,
+            |d: &mut Device| d.incoming = false,
+            |d: &mut Device| d.control_until = Some(1400),
+            |d: &mut Device| d.expires += 3600,
+        ] {
+            let mut bad = next.clone();
+            mutate(&mut bad);
+            assert!(id.apply_renewal(bad, 1100).is_err());
+        }
+        id.apply_renewal(next.clone(), 1100).unwrap();
+        let sealed = id.seal(&[5; 64]).unwrap();
+        let restored = Identity::open(&sealed, &[5; 64], 5000).unwrap();
+        assert_eq!(restored.device().session, next.session);
+        assert!(restored.sign_request(path, b"{}", 5000).is_err());
+        assert!(restored.public_status(5000).incoming);
+        assert!(restored.public_status(5000).renewable);
+        assert!(restored.sign_request(path, b"{}", next.expires).is_err());
+    }
+
     #[test]
     fn persistent_login_is_not_a_control_lease() {
         let mut id = identity(true);
@@ -649,7 +752,10 @@ mod tests {
         assert!(id.public_status(device.expires - 1).logged_in);
         assert!(!id.public_status(device.expires).logged_in);
         device.expires += 31;
-        assert!(matches!(Identity::from_approved([7; 32], device, 1000), Err(Error::Expired)));
+        assert!(matches!(
+            Identity::from_approved([7; 32], device, 1000),
+            Err(Error::Expired)
+        ));
     }
     #[test]
     fn signed_request_binds_exact_body_session_path_and_nonce() {

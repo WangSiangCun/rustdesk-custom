@@ -38,6 +38,7 @@ pub enum PublicRequest {
     DisableIncoming,
     Claim { hello: Hello, binding: [u8; 32] },
     Devices,
+    UpgradeLogin,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PublicResponse(Value);
@@ -91,6 +92,8 @@ pub fn dispatch(command: &str) -> String {
         "cancel" => PublicRequest::Cancel,
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         "enable-incoming" => PublicRequest::EnableIncoming,
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        "upgrade-login" => PublicRequest::UpgradeLogin,
         "disable-incoming" => PublicRequest::DisableIncoming,
         _ => return public_result(Err(Error::InvalidInput)).to_string(),
     };
@@ -194,7 +197,15 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
     let mut account =
         DesktopAccount::restore(&Config::get_option(STORE_KEY), &secret).unwrap_or_default();
     match runtime.block_on(account.current(&cloud)) {
-        Ok(Some(status)) => ACCESS.verified_refresh(&status),
+        Ok(Some(status)) => {
+            ACCESS.verified_refresh(&status);
+            // Startup may rotate the login before the first UI poll.
+            if status.renewable && !ACCESS.blocked() {
+                if let Ok(Some(sealed)) = account.seal(&secret) {
+                    Config::set_option(STORE_KEY.into(), sealed);
+                }
+            }
+        },
         Ok(None) => ACCESS.block(),
         // An unavailable network is not a logout. Keep the sealed identity
         // for retry, without granting incoming access on an unverified state.
@@ -212,7 +223,7 @@ fn account_worker(receive: mpsc::Receiver<Job>) {
         let approval = matches!(
             command,
             Command::Public(
-                PublicRequest::Begin | PublicRequest::EnableIncoming | PublicRequest::Poll
+                PublicRequest::Begin | PublicRequest::EnableIncoming | PublicRequest::UpgradeLogin | PublicRequest::Poll
             )
         );
         let persist = matches!(
@@ -269,7 +280,9 @@ async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudCli
         Command::Public(PublicRequest::Begin) => {
             json!({"state":"approval","approval":account.begin(cloud,Config::get_id()).await?})
         }
-        Command::Public(PublicRequest::EnableIncoming) => {
+        // Upgrade is a browser re-approval, not revocation: cancelling it must
+        // preserve the still-valid, time-limited login.
+        Command::Public(PublicRequest::UpgradeLogin | PublicRequest::EnableIncoming) => {
             json!({"state":"approval","approval":account.begin_incoming(cloud).await?})
         }
         Command::Public(PublicRequest::Poll) => match account.poll(cloud).await? {

@@ -8,6 +8,7 @@ class DeskSession {
   final DeskCall call;
   final Future<bool> Function(Uri) open;
   final void Function() changed;
+  bool renewable = false;
   bool busy = false, initialized = false, incoming = false, truncated = false;
   String? account, pendingKey, error;
   List<Map<String, dynamic>>? devices;
@@ -45,7 +46,7 @@ class DeskSession {
     initialized = true;
     account = pendingKey = null;
     devices = null;
-    incoming = truncated = false;
+    renewable = incoming = truncated = false;
   }
 
   bool expireIfDue() {
@@ -146,6 +147,7 @@ class DeskSession {
           final until = status['control_until'];
           _controlUntil = until is int && until <= expires ? until * 1000 : null;
           incoming = status['incoming'] == true && !controlExpired;
+          renewable = incoming && status['renewable'] == true;
           pendingKey = null;
           changed();
           try {
