@@ -834,5 +834,18 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Unicode შეყვანის ჩართვა"),
         ("unicode-input-tip", "Unicode ტექსტის მიღება, რომელსაც აგზავნიან ისეთი ხელსაწყოები, როგორიცაა KeePassXC Auto-Type. საჭიროა შეყვანის წყარო 1."),
         ("Remote terminal access requires an active desktop session", "ტერმინალზე დისტანციური წვდომისთვის საჭიროა სამუშაო მაგიდის აქტიური სესია"),
+        ("Smart mode", ""),
+        ("Smooth mode", ""),
+        ("Ultra smooth", ""),
+        ("Quality first", ""),
+        ("Weak network", ""),
+        ("Performance mode", ""),
+        ("Requested FPS", ""),
+        ("Queued frames", ""),
+        ("Frame processing", ""),
+        ("Receive rate", ""),
+        ("Render FPS", ""),
+        ("Network delay", ""),
+        ("Target bitrate", ""),
     ].iter().cloned().collect();
 }

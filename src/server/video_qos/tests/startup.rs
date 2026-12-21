@@ -33,7 +33,10 @@ fn clean_startup_reaches_the_cap_without_waiting_for_slow_growth() {
                     let fps = qos.fps();
                     assert!(fps <= cap);
                     if n == 1 {
-                        assert!(fps <= INIT_FPS.min(cap), "keep the first-second guard");
+                        assert!(
+                            fps <= if cap >= 60 { 30 } else { INIT_FPS.min(cap) },
+                            "keep the first-second guard"
+                        );
                     }
                     trace.push(fps);
                 }

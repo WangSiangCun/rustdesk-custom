@@ -5068,23 +5068,36 @@ impl Connection<'_> {
                         ((display.width() as f64) / scale).round() as _,
                         (display.height() as f64 / scale).round() as _,
                     );
-                    if record_changed {
-                        display_service::set_last_changed_resolution(
-                            &name,
+                    let requested = (r.width, r.height);
+                    let apply = |(w, h): (i32, i32)| {
+                        crate::platform::change_resolution(&name, w as _, h as _)
+                    };
+                    let result = apply(requested).map(|_| requested);
+                    #[cfg(windows)]
+                    let result = result.or_else(|err| {
+                        if !record_changed
+                            || crate::get_builtin_option("poolai-product-name") != "PoolAIDesk"
+                        {
+                            return Err(err);
+                        }
+                        let modes = crate::platform::resolutions(&name);
+                        let Some(target) = crate::stream_tuning::fallback_mode(
                             original,
-                            (r.width, r.height),
-                        );
-                    }
-                    if let Err(e) =
-                        crate::platform::change_resolution(&name, r.width as _, r.height as _)
-                    {
-                        log::error!(
-                            "Failed to change resolution '{}' to ({},{}): {:?}",
-                            &name,
-                            r.width,
-                            r.height,
-                            e
-                        );
+                            requested,
+                            modes.iter().map(|m| (m.width, m.height)),
+                        ) else {
+                            return Err(err);
+                        };
+                        apply(target).map(|_| target)
+                    });
+                    match result {
+                        Ok(target) if record_changed && target != original => {
+                            display_service::set_last_changed_resolution(&name, original, target);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            log::error!("Failed to change resolution to {:?}: {:?}", requested, e)
+                        }
                     }
                 }
             }

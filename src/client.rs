@@ -599,11 +599,19 @@ impl Client {
             contained,
         )
         .boxed();
-        if has_webrtc_offerer {
+        // A relay result on one punch must not immediately preempt the other
+        // pending direct path. Forced relay already returned above. Do not add
+        // transports or alter channel binding for account sessions.
+        if has_webrtc_offerer || crate::get_builtin_option("poolai-product-name") == "PoolAIDesk" {
+            let grace_ms = if has_webrtc_offerer {
+                Self::relay_fallback_delay_ms()
+            } else {
+                300
+            };
             return race_transports_prefer_webrtc(
                 preferred_fut,
                 vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
+                grace_ms,
                 |result| result.0 .1,
             )
             .await;
@@ -3385,6 +3393,18 @@ impl LoginConfigHandler {
         &mut self.config
     }
 
+    pub(crate) fn stream_fps(&self, quality: &str) -> usize {
+        if !cfg!(feature = "flutter") || get_builtin_option("poolai-product-name") != "PoolAIDesk" {
+            return 30;
+        }
+        crate::stream_tuning::profile_fps(
+            quality,
+            &self.get_option("poolai-stream-profile"),
+            (self.version == 0 || self.version >= get_version_number("1.2.0"))
+                && (!crate::using_public_server() || self.direct == Some(true)),
+        )
+    }
+
     /// Get [`OptionMessage`] of the current [`LoginConfigHandler`].
     /// Return `None` if there's no option, for example, when the session is only for file transfer.
     ///
@@ -3432,6 +3452,14 @@ impl LoginConfigHandler {
                 msg.custom_fps = custom_fps;
                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
+        }
+        if q != "custom"
+            && cfg!(feature = "flutter")
+            && get_builtin_option("poolai-product-name") == "PoolAIDesk"
+        {
+            let target = self.stream_fps(&q);
+            msg.custom_fps = target as i32;
+            *self.custom_fps.lock().unwrap() = Some(target);
         }
         let view_only = self.get_toggle_option("view-only");
         if view_only {
@@ -4024,6 +4052,7 @@ pub fn start_video_thread<F, T>(
     video_receiver: mpsc::Receiver<MediaData>,
     video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
+    decode_us: Arc<std::sync::atomic::AtomicUsize>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
     video_callback: F,
@@ -4043,6 +4072,7 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut last_present = None::<std::time::Instant>;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4084,14 +4114,29 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
+                            let decode_start = std::time::Instant::now();
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
+                                    decode_us.store(
+                                        decode_start.elapsed().as_micros().max(1) as usize,
+                                        std::sync::atomic::Ordering::Relaxed,
                                     );
+                                    // Keep decoding reference frames (and recording), but avoid uploading
+                                    // obsolete textures/RGBA while catching up after a burst.
+                                    let queued = video_queue.read().unwrap().len();
+                                    if format_changed
+                                        || last_present.map_or(true, |t| {
+                                            crate::stream_tuning::present(queued, t.elapsed())
+                                        })
+                                    {
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                        );
+                                        last_present = Some(std::time::Instant::now());
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
@@ -4211,20 +4256,21 @@ fn fps_calculate(
     duration: &mut std::time::Duration,
 ) {
     if format_changed {
+        *fps.write().unwrap() = None;
         *count = 0;
         *duration = std::time::Duration::ZERO;
         *skip_beginning = 0;
     }
-    // // The first frame will be very slow
+    // Warm-up is not representative of steady-state processing capacity.
     if *skip_beginning < 3 {
         *skip_beginning += 1;
         return;
     }
     *duration += elapsed;
     *count += 1;
-    let ms = duration.as_millis();
-    if *count % 10 == 0 && ms > 0 {
-        *fps.write().unwrap() = Some((*count as usize) * 1000 / (ms as usize));
+    let micros = duration.as_micros();
+    if *count % 10 == 0 && micros > 0 {
+        *fps.write().unwrap() = Some(((*count as u128) * 1_000_000 / micros).max(1) as usize);
     }
     // Clear to get real-time fps
     if *count >= 30 {
