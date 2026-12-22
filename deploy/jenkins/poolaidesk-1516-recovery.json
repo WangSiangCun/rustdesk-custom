@@ -1,0 +1,9 @@
+{
+  "tag": "poolai-v1.5.16",
+  "sha": "3f688f1208cba9efdb98b7dbd9cdf4b323b36477",
+  "runs": {
+    "poolai-customer.yml": 50860454888,
+    "poolai-mobile.yml": 50860458655,
+    "poolai-ios.yml": 51059357941
+  }
+}
