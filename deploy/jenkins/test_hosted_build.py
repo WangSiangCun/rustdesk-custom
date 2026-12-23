@@ -6,6 +6,7 @@ from unittest.mock import patch
 import zipfile
 
 import hosted_build as h
+import adopt_runs as recovery
 from previous import select_previous
 
 
@@ -84,6 +85,31 @@ class HostedBuildTest(unittest.TestCase):
             self.assertTrue(h.ready(receipt, self.version, self.sha))
             self.assertEqual(len(self.dispatches), 3)
             self.assertFalse(self.output.exists())
+
+    def test_recovery_reuses_only_completed_tag_runs(self):
+        tag = 'poolai-v' + self.version
+        source = self.dir / 'reviewed.json'
+        receipt = self.dir / 'dispatch.json'
+        state = dict(tag=tag, sha=self.sha, runs=dict(zip(h.WORKFLOWS, self.runs)))
+        source.write_text(json.dumps(state))
+        for run in self.runs.values():
+            run['head_branch'] = tag
+        with (
+            patch.object(h, 'github', self.api),
+            patch.object(recovery, 'github', self.api),
+            patch.object(recovery, 'remote_identity', return_value=(self.sha, self.sha)),
+        ):
+            for patch_data, obj in [({'head_branch': 'main'}, self.runs[102]),
+                                    ({'run_attempt': 2}, self.runs[102]),
+                                    ({'status': 'queued'}, self.runs[102]),
+                                    ({'expired': True}, self.listings[101]['artifacts'][0])]:
+                with self.subTest(patch_data=patch_data), patch.dict(obj, patch_data):
+                    with self.assertRaises(ValueError):
+                        recovery.adopt(source, receipt, self.version, self.sha)
+                    self.assertFalse(receipt.exists())
+            recovery.adopt(source, receipt, self.version, self.sha)
+        self.assertEqual(json.loads(receipt.read_text()), state)
+        self.assertEqual(self.dispatches, [])
 
     def test_corrupt_dispatch_receipt(self):
         with patch.object(h, 'github', self.api), patch.object(h, 'remote_identity', return_value=(self.sha, self.sha)):

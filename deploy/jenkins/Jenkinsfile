@@ -90,7 +90,7 @@ pipeline {
                     if (failed) { error('DESK_PREFLIGHT: ' + failed.join(', ')) }
                 }
                 withCredentials([string(credentialsId: 'poolaidesk-github-release', variable: 'DESK_RELEASE_TOKEN')]) {
-                    sh 'set +x; python3 deploy/jenkins/hosted_build.py dispatch'
+                    sh 'set +x; python3 deploy/jenkins/adopt_runs.py deploy/jenkins/poolaidesk-1517-recovery.json'
                 }
                 stash name: 'receipt', includes: 'dispatch.json'
                 archiveArtifacts artifacts: 'dispatch.json', fingerprint: true
