@@ -9,17 +9,6 @@ import hosted_build as h
 from previous import select_previous
 
 
-class ReleaseMetadataTest(unittest.TestCase):
-    def test_versioned_notes_match_candidate(self):
-        import re
-        root = Path(__file__).resolve().parents[2]
-        version, code = re.search(r'^version: ([0-9.]+)\+([0-9]+)$',
-                                  (root / 'flutter/pubspec.yaml').read_text(encoding='utf8'), re.M).groups()
-        header = (root / 'deploy/jenkins/notes.txt').read_text(encoding='utf8').splitlines()[0]
-        self.assertIn(version, header)
-        self.assertIn('（' + code + '）', header)
-
-
 class PreviousReleaseTest(unittest.TestCase):
     def test_unpublished_candidate_is_not_previous_deployment(self):
         catalog = {'schema_version': 1, 'releases': [

@@ -33,6 +33,9 @@ def validate():
     build = Path(".github/workflows/flutter-build.yml").read_text(encoding="utf8")
     if re.findall(r'^  VERSION: "([^"]+)"$', build, re.M) != [version]:
         raise ValueError("builder version mismatch")
+    notes = Path("deploy/jenkins/notes.txt").read_text(encoding="utf8").splitlines()
+    if not notes or not notes[0].startswith(f"PoolAIDesk {version}（{code}）"):
+        raise ValueError("release notes header mismatch")
     return version, code
 
 

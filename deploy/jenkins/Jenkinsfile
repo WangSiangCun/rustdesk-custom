@@ -28,6 +28,7 @@ pipeline {
                     stash name: 'control', includes: 'deploy/jenkins/**'
                     if (env.DESK_MODE == 'release') {
                         sh 'git fetch --tags origin refs/heads/main && git checkout --detach FETCH_HEAD'
+                        sh 'python3 -B -m unittest discover -s .github/scripts -p test_poolai_candidate.py'
                         def candidate = sh(script: 'python3 .github/scripts/poolai_candidate.py verify', returnStdout: true).trim().tokenize()
                         env.DESK_VERSION = candidate[0].substring(8)
                         env.RELEASE_SHA = candidate[1]
