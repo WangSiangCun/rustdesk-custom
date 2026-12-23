@@ -1,0 +1,27 @@
+name: PoolAIDesk macOS capacity diagnostic
+on:
+  push:
+    branches: [fix/desk-macos-capacity-1223]
+permissions:
+  contents: read
+jobs:
+  native-arm64:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Verify native Apple SDKs without product code or credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-version
+          printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/poolai-capacity.c"
+          xcrun --sdk macosx clang -arch arm64 "$RUNNER_TEMP/poolai-capacity.c" -o "$RUNNER_TEMP/poolai-capacity"
+          test "$(lipo -archs "$RUNNER_TEMP/poolai-capacity")" = arm64
+          "$RUNNER_TEMP/poolai-capacity"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios13.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -c "$RUNNER_TEMP/poolai-capacity.c" -o "$RUNNER_TEMP/poolai-capacity-ios.o"
+          test "$(lipo -archs "$RUNNER_TEMP/poolai-capacity-ios.o")" = arm64
+          echo 'CAPACITY_OK native-arm64 macos-15 MacOSX+iPhoneOS'
