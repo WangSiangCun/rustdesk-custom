@@ -319,8 +319,28 @@ class _DeskServicePromptState extends State<DeskServicePrompt> {
       );
 }
 
+class DeskPresenceLabel extends StatelessWidget {
+  final bool? online;
+  const DeskPresenceLabel(this.online, {super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final color = online == true
+        ? Theme.of(context).colorScheme.primary
+        : Theme.of(context).colorScheme.onSurfaceVariant;
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      Icon(online == null ? Icons.help_outline : Icons.circle,
+          size: online == null ? 13 : 8, color: color),
+      const SizedBox(width: 5),
+      Text(online == null ? '状态未知' : online! ? '在线' : '离线',
+          style: Theme.of(context).textTheme.labelMedium?.copyWith(color: color)),
+    ]);
+  }
+}
+
 class DeskDevices extends StatelessWidget {
   final List<Map<String, dynamic>>? devices;
+  final Map<String, bool> presence;
   final bool busy, truncated;
   final String? error;
   final VoidCallback refresh;
@@ -328,6 +348,7 @@ class DeskDevices extends StatelessWidget {
   const DeskDevices(
       {super.key,
       required this.devices,
+      this.presence = const {},
       required this.busy,
       required this.truncated,
       this.error,
@@ -385,6 +406,7 @@ class DeskDevices extends StatelessWidget {
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
                                             fontWeight: FontWeight.w600)),
+                                    DeskPresenceLabel(presence[id]),
                                     if (label.system == '系统待同步')
                                       Text('连接成功或对端重新授权后更新系统信息',
                                           style: Theme.of(context).textTheme.bodySmall),

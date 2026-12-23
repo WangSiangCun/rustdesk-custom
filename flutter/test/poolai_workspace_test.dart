@@ -4,8 +4,52 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common/widgets/poolai_workspace.dart';
+import 'package:flutter_hbb/common/widgets/poolai_presence.dart';
 
 void main() {
+  testWidgets('presence matches the signed-in directory and expires on failure', (t) async {
+    final queries = <List<String>>[];
+    final p = DeskPresence((ids) async { queries.add(ids); });
+    const devices = [{'remote_id': '123'}, {'remote_id': '456'}];
+    p.follow('first', devices);
+    expect(queries.single, ['123', '456']);
+    expect(p.value, isEmpty);
+    p.receive({'onlines': '123', 'offlines': ''});
+    p.receive({'onlines': '123,456', 'offlines': '456'});
+    expect(p.value, isEmpty);
+    p.receive({'onlines': '456', 'offlines': '123'});
+    expect(p.value, {'123': false, '456': true});
+    await t.pump(const Duration(seconds: 15));
+    expect(queries.length, 2);
+    await t.pump(const Duration(seconds: 10));
+    expect(p.value, isEmpty);
+    p.receive({'onlines': '456', 'offlines': '123'});
+    expect(p.value, isEmpty);
+    p.pause(true);
+    await t.pump(const Duration(seconds: 35));
+    expect(queries.length, 2);
+    p.pause(false);
+    p.receive({'onlines': '123', 'offlines': '456'});
+    expect(p.value['123'], isTrue);
+    p.follow(null, null);
+    expect(p.value, isEmpty);
+    p.follow('second', const [{'remote_id': '789'}]);
+    p.receive({'onlines': '456', 'offlines': '123'});
+    expect(p.value, isEmpty);
+    p.dispose();
+  });
+  testWidgets('device card shows presence independently of authorization', (t) async {
+    for (final state in <bool?, String>{true:'在线',false:'离线',null:'状态未知'}.entries) {
+      await t.pumpWidget(MaterialApp(home: Scaffold(body: DeskDevices(
+        devices: const [{'remote_id':'123', 'name':'Test', 'platform':'Windows', 'incoming':true}],
+        presence: {if(state.key != null) '123':state.key!},
+        busy:false, truncated:false, refresh:(){}, onConnect:(_){},
+      ))));
+      expect(find.text(state.value), findsOneWidget);
+      expect(find.text('连接'), findsOneWidget);
+      expect(find.textContaining('同账号验证后免确认'), findsOneWidget);
+    }
+  });
   testWidgets('Granted at startup, permission revoked and restored on resume',
       (t) async {
     DeskAccess? missing;

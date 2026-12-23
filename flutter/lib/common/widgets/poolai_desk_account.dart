@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:window_manager/window_manager.dart';
 import '../../common.dart' show globalKey, isDesktop, isWeb, gFFI;
 import 'poolai_session.dart';
+import 'poolai_presence.dart';
 import 'poolai_workspace.dart';
 
 bool get isPoolDesk =>
@@ -23,6 +24,14 @@ const _mint = Color(0xff5eead4),
     _bg = Color(0xff0b1220),
     _panel = Color(0xff111827);
 final _changes = ValueNotifier<int>(0);
+final _presence = DeskPresence((ids) => bind.queryOnlines(ids: ids));
+const _presenceEvent = 'callback_query_onlines';
+const _presenceOwner = 'poolai-device-directory';
+
+void _refreshDirectory() {
+  _presence.refresh();
+  unawaited(_session.run('current'));
+}
 Future<Map<String, dynamic>> _native(String cmd) async =>
     jsonDecode(await bind.mainGetCommon(key: 'poolai-desk:$cmd'))
         as Map<String, dynamic>;
@@ -235,6 +244,10 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _changes.addListener(_onChange);
+    platformFFI.registerEventHandler(_presenceEvent, _presenceOwner,
+        (event) async => _presence.receive(event));
+    _presence.pause(false);
+    _presence.follow(_session.account, _session.devices);
     if (Platform.isMacOS) unawaited(_loadControlPane());
     _refresh = Timer.periodic(const Duration(minutes: 2), (_) => _sync());
     _auto = bind.mainGetLocalOption(key: _updateKey) != 'N';
@@ -252,6 +265,7 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
   }
 
   void _onChange() {
+    _presence.follow(_session.account, _session.devices);
     if (_wasSignedIn && _session.account == null) {
       globalKey.currentState?.popUntil((route) => route.isFirst);
     }
@@ -266,6 +280,7 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _presence.pause(state != AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) _sync();
   }
 
@@ -273,6 +288,8 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
   void dispose() {
     _refresh.cancel();
     _updates.cancel();
+    platformFFI.unregisterEventHandler(_presenceEvent, _presenceOwner);
+    _presence.follow(null, null);
     _changes.removeListener(_onChange);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -332,7 +349,10 @@ class DeskDirectory extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<int>(
       valueListenable: _changes,
-      builder: (context, _, __) => DeskDevices(
+      builder: (context, _, __) => ValueListenableBuilder<Map<String, bool>>(
+          valueListenable: _presence,
+          builder: (context, presence, child) => DeskDevices(
+          presence: presence,
           devices: _session.devices?.map((d) => <String, dynamic>{
               ...d,
               'knownPlatform': knownPlatforms[d['remote_id']],
@@ -340,8 +360,8 @@ class DeskDirectory extends StatelessWidget {
           busy: _session.busy,
           truncated: _session.truncated,
           error: _session.error,
-          refresh: () => _session.run('current'),
-          onConnect: onConnect));
+          refresh: _refreshDirectory,
+          onConnect: onConnect)));
 }
 
 class DeskAccountButton extends StatelessWidget {
@@ -431,7 +451,7 @@ class PoolAIDeskAccount extends StatelessWidget {
                               IconButton(
                                   tooltip: '刷新设备',
                                   onPressed:
-                                      s.busy ? null : () => s.run('current'),
+                                      s.busy ? null : _refreshDirectory,
                                   icon: const Icon(Icons.refresh))
                             ]),
                             for (final d
@@ -444,10 +464,21 @@ class PoolAIDeskAccount extends StatelessWidget {
                                       title: Text(d['current'] == true
                                           ? '本机 · ${label.title}'
                                           : label.title),
-                                      subtitle: SelectableText([
-                                        if (label.title != label.system) label.system,
-                                        d['remote_id'],
-                                      ].join(' · ')),
+                                      subtitle: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          ValueListenableBuilder<Map<String, bool>>(
+                                            valueListenable: _presence,
+                                            builder: (_, state, child) => DeskPresenceLabel(
+                                                state[d['remote_id']?.toString().trim()]),
+                                          ),
+                                          SelectableText([
+                                            if (label.title != label.system) label.system,
+                                            d['remote_id'],
+                                          ].join(' · ')),
+                                        ],
+                                      ),
                                       trailing: d['current'] == true
                                           ? null
                                           : Text(deskDeviceAccess(d)),
