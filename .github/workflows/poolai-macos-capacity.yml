@@ -1,7 +1,10 @@
 name: PoolAIDesk macOS capacity diagnostic
 on:
+  workflow_dispatch:
+  workflow_dispatch:
   push:
     branches: [fix/desk-macos-capacity-1223]
+    paths: [.github/workflows/poolai-macos-capacity.yml]
 permissions:
   contents: read
 jobs:
