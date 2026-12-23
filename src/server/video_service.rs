@@ -93,8 +93,8 @@ impl DxgiRecoveryState {
             .unwrap_or(true)
         {
             self.attempts = 0;
-            self.window_started = Some(Instant::now());
         }
+        self.window_started = Some(Instant::now());
         if self.attempts >= DXGI_RECOVERY_LIMIT {
             self.fallback_pending = true;
             return None;
@@ -962,8 +962,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             bail!("SWITCH");
                         }
                         log::warn!(
-                            "dxgi access lost after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to gdi: {err:?}",
-                            DXGI_RECOVERY_WINDOW.as_secs()
+                            "dxgi access lost after {DXGI_RECOVERY_LIMIT} consecutive restarts, fall back to gdi: {err:?}"
                         );
                         dxgi_recovery_state.lock().unwrap().take_fallback_pending();
                     }
@@ -1579,6 +1578,38 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_five_second_failures_eventually_fall_back() {
+        use super::DxgiRecoveryState;
+        use std::time::Duration;
+        let mut recovery = DxgiRecoveryState::new();
+        assert_eq!(recovery.next_attempt(), Some(1));
+        for expected in [Some(2), Some(3), None] {
+            recovery.window_started = recovery
+                .window_started
+                .map(|last| last - Duration::from_secs(5));
+            assert_eq!(recovery.next_attempt(), expected);
+        }
+        assert!(recovery.take_fallback_pending());
+        assert!(!recovery.take_fallback_pending());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_recovers_new_budget_after_a_quiet_gap() {
+        use super::DxgiRecoveryState;
+        use std::time::{Duration, Instant};
+        let mut recovery = DxgiRecoveryState::new();
+        assert_eq!(recovery.next_attempt(), Some(1));
+        assert_eq!(recovery.next_attempt(), Some(2));
+        recovery.window_started = Some(Instant::now() - Duration::from_secs(11));
+        assert_eq!(recovery.next_attempt(), Some(1));
+        assert!(recovery.take_restart_pending());
+        assert!(!recovery.take_restart_pending());
+        assert!(!recovery.take_fallback_pending());
+    }
     use super::{refresh_allowed, VideoFrameController, FRAME_FETCHED_NOTIFIERS};
 
     #[test]
