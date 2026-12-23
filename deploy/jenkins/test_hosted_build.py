@@ -28,6 +28,33 @@ class PreviousReleaseTest(unittest.TestCase):
                     select_previous(row, current, known)
 
 
+class RecoveryNotesTest(unittest.TestCase):
+    def test_pinned_release_notes_and_manifest_agree(self):
+        import plistlib
+        import release as catalog
+        import gate
+        version, code = '1.5.17', '85'
+        notes = Path(recovery.__file__).with_name('notes.txt').read_text(encoding='utf-8').strip().splitlines()
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            pe = bytearray(1024); pe[:2] = b'MZ'; pe[60:64] = (128).to_bytes(4, 'little'); pe[128:134] = b'PE\0\0\x64\x86'
+            (folder / 'PoolAIDesk-1.5.17-windows-x86_64.exe').write_bytes(pe)
+            (folder / 'PoolAIDesk-1.5.17-macos-aarch64.dmg').write_bytes(bytes(512) + b'koly' + bytes(508))
+            (folder / 'PoolAIDesk-1.5.17-universal.apk').write_bytes(bytes(1024))
+            with zipfile.ZipFile(folder / 'PoolAIDesk-1.5.17-ios-aarch64-unsigned.ipa', 'w') as archive:
+                archive.writestr('Payload/PoolAIDesk.app/Info.plist', plistlib.dumps(dict(CFBundleIdentifier='online.poolai.desk', CFBundleVersion=code, CFBundleShortVersionString=version)))
+                archive.writestr('Payload/PoolAIDesk.app/fixture', bytes(1024))
+            # This fixture tests release metadata, not real package signatures.
+            with patch.object(catalog, 'check_android'):
+                doc = catalog.assemble(folder, version, code, notes)
+            self.assertEqual(gate.verify(folder, doc, '7'*40, '7'*40, '7'*40), 'poolai-v1.5.17')
+            stale = [notes[0].replace(version, '1.5.16'), *notes[1:]]
+            with self.assertRaisesRegex(ValueError, '^release notes$'):
+                catalog.assemble(folder, version, code, stale)
+            with patch.dict(doc, notes=stale), self.assertRaisesRegex(ValueError, '^notes mismatch$'):
+                gate.verify(folder, doc, '7'*40, '7'*40, '7'*40)
+
+
 class HostedBuildTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
