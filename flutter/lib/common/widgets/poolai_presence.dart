@@ -1,11 +1,12 @@
 import 'dart:async';
+import 'dart:ui' show AppLifecycleState;
 import 'package:flutter/foundation.dart';
 
 /// The directory lists enrolled devices, not online devices. Never infer
 /// presence from a grant, a failed query, or lack of a matching response.
 class DeskPresence extends ValueNotifier<Map<String, bool>> {
   DeskPresence(this.query) : super(const {});
-  final Future<void> Function(List<String>) query;
+  final Future<Map<String, bool>> Function() query;
   Set<String> _ids = {};
   Timer? _next, _deadline;
   String? _account;
@@ -50,26 +51,25 @@ class DeskPresence extends ValueNotifier<Map<String, bool>> {
     _deadline = Timer(const Duration(seconds: 10), () {
       if (value.isNotEmpty) value = const {};
     });
-    unawaited(Future.sync(() => query(_ids.toList(growable: false)))
-        .catchError((Object error) {
+    unawaited(Future.sync(query).then((next) {
+      if (generation != _generation || !(_deadline?.isActive ?? false)) return;
+      _deadline?.cancel();
+      if (!setEquals(next.keys.toSet(), _ids)) {
+        if (value.isNotEmpty) value = const {};
+        return;
+      }
+      if (!mapEquals(value, next)) value = Map.unmodifiable(next);
+    }).catchError((Object error) {
       if (generation != _generation || !(_deadline?.isActive ?? false)) return;
       _deadline?.cancel();
       if (value.isNotEmpty) value = const {};
     }));
   }
 
-  void receive(Map<String, dynamic> event) {
-    if (!(_deadline?.isActive ?? false)) return;
-    final yes = event['onlines'], no = event['offlines'];
-    if (yes is! String || no is! String) return;
-    final online = yes.split(',').where((v) => v.isNotEmpty).toSet();
-    final offline = no.split(',').where((v) => v.isNotEmpty).toSet();
-    // The native event bus also carries Recent and Favorites batches.
-    if (!setEquals(online.union(offline), _ids) ||
-        online.intersection(offline).isNotEmpty) return;
-    _deadline?.cancel();
-    final next = {for (final id in _ids) id: online.contains(id)};
-    if (!mapEquals(value, next)) value = Map.unmodifiable(next);
+  void lifecycle(AppLifecycleState state, {required bool desktop}) {
+    // Desktop inactive means unfocused, not hidden.
+    pause(state != AppLifecycleState.resumed &&
+        !(desktop && state == AppLifecycleState.inactive));
   }
 
   @override

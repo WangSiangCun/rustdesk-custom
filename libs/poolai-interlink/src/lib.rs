@@ -345,6 +345,7 @@ impl Identity {
                 "renew"
                     | "current"
                     | "devices"
+                    | "presence"
                     | "logout"
                     | "disable"
                     | "issue"
@@ -853,6 +854,12 @@ mod tests {
         let key = SigningKey::from_bytes(&id.seed).verifying_key();
         let sig = Signature::from_bytes(&decode::<64>(&signed.headers["X-PoolAI-Proof"]).unwrap());
         assert!(key.verify_strict(message.as_bytes(), &sig).is_ok());
+        let presence = id
+            .sign_request_with_nonce("/api/v1/desk/device/presence", b"{}", 1000, &nonce)
+            .unwrap();
+        let presence_sig = Signature::from_bytes(&decode::<64>(&presence.headers["X-PoolAI-Proof"]).unwrap());
+        assert!(key.verify_strict(message.replace("/current", "/presence").as_bytes(), &presence_sig).is_ok());
+        assert!(key.verify_strict(message.as_bytes(), &presence_sig).is_err());
         assert!(key
             .verify_strict(message.replace("1000", "1001").as_bytes(), &sig)
             .is_err());

@@ -8,6 +8,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
 };
@@ -99,6 +100,12 @@ struct DirectoryEntry {
     remote_id: String,
     current: bool,
     incoming: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevicePresence {
+    states: BTreeMap<String, bool>,
 }
 
 #[derive(Default)]
@@ -288,6 +295,19 @@ impl DesktopAccount {
             }
             Err(error) => Err(error),
         }
+    }
+
+    pub async fn presence(&mut self, cloud: &CloudClient) -> Result<DevicePresence> {
+        self.expire();
+        let identity = self.identity.as_ref().ok_or(Error::Unauthorized)?;
+        let payload = cloud
+            .signed(self.time()?, identity, "presence", &json!({}))
+            .await?;
+        let presence: DevicePresence = serde_json::from_value(payload).map_err(|_| Error::Protocol)?;
+        if presence.states.len() > 64 {
+            return Err(Error::Protocol);
+        }
+        Ok(presence)
     }
 
     pub async fn devices(&mut self, cloud: &CloudClient) -> Result<DeviceDirectory> {
@@ -693,6 +713,9 @@ mod tests {
 
     #[test]
     fn directory_exposes_only_display_fields() {
+        assert!(serde_json::from_value::<DevicePresence>(json!({"states":{"123":true,"456":false}})).is_ok());
+        assert!(serde_json::from_value::<DevicePresence>(json!({"states":{"123":null}})).is_err());
+        assert!(serde_json::from_value::<DevicePresence>(json!({"states":{},"session":"unexpected"})).is_err());
         let mut value = json!({"devices":[{"name":"Desk", "remote_id":"123456789", "current":true, "incoming":false}],"truncated":false});
         assert!(serde_json::from_value::<DeviceDirectory>(value.clone()).is_ok());
         value["devices"][0]["platform"] = json!("Windows");

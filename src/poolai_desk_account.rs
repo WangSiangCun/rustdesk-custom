@@ -38,6 +38,7 @@ pub enum PublicRequest {
     DisableIncoming,
     Claim { hello: Hello, binding: [u8; 32] },
     Devices,
+    Presence,
     UpgradeLogin,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,6 +89,7 @@ pub fn dispatch(command: &str) -> String {
         "poll" => PublicRequest::Poll,
         "current" => PublicRequest::Current,
         "devices" => PublicRequest::Devices,
+        "presence" => PublicRequest::Presence,
         "build" => return json!({"version":env!("CARGO_PKG_VERSION"),"channel":option_env!("POOLAI_DESK_CHANNEL").unwrap_or("stable"),"platform":std::env::consts::OS,"arch":std::env::consts::ARCH}).to_string(),
         "logout" => PublicRequest::Logout,
         "cancel" => PublicRequest::Cancel,
@@ -348,6 +350,9 @@ async fn handle(command: Command, account: &mut DesktopAccount, cloud: &CloudCli
             }
             None => json!({"state":"signed_out"}),
         },
+        Command::Public(PublicRequest::Presence) => {
+            json!({"state":"presence","presence":account.presence(cloud).await?})
+        }
         Command::Public(PublicRequest::Devices) => {
             json!({"state":"directory","directory":account.devices(cloud).await?})
         }

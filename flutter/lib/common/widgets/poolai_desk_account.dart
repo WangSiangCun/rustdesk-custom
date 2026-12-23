@@ -24,9 +24,12 @@ const _mint = Color(0xff5eead4),
     _bg = Color(0xff0b1220),
     _panel = Color(0xff111827);
 final _changes = ValueNotifier<int>(0);
-final _presence = DeskPresence((ids) => bind.queryOnlines(ids: ids));
-const _presenceEvent = 'callback_query_onlines';
-const _presenceOwner = 'poolai-device-directory';
+final _presence = DeskPresence(() async {
+  final response = await _native('presence');
+  if (response['state'] != 'presence') throw StateError('Presence unavailable');
+  final states = (response['presence'] as Map)['states'] as Map;
+  return states.map((id, online) => MapEntry(id as String, online as bool));
+});
 
 void _refreshDirectory() {
   _presence.refresh();
@@ -244,8 +247,6 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _changes.addListener(_onChange);
-    platformFFI.registerEventHandler(_presenceEvent, _presenceOwner,
-        (event) async => _presence.receive(event));
     _presence.pause(false);
     _presence.follow(_session.account, _session.devices);
     if (Platform.isMacOS) unawaited(_loadControlPane());
@@ -280,7 +281,7 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _presence.pause(state != AppLifecycleState.resumed);
+    _presence.lifecycle(state, desktop: isDesktop);
     if (state == AppLifecycleState.resumed) _sync();
   }
 
@@ -288,7 +289,6 @@ class _GateState extends State<DeskGate> with WidgetsBindingObserver {
   void dispose() {
     _refresh.cancel();
     _updates.cancel();
-    platformFFI.unregisterEventHandler(_presenceEvent, _presenceOwner);
     _presence.follow(null, null);
     _changes.removeListener(_onChange);
     WidgetsBinding.instance.removeObserver(this);
