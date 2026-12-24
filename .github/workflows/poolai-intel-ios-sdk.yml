@@ -1,0 +1,28 @@
+name: PoolAIDesk Intel-host iOS SDK diagnostic
+on:
+  push:
+    branches: [ci/poolaidesk-intel-sdk-1224]
+    paths: [.github/workflows/poolai-intel-ios-sdk.yml]
+permissions:
+  contents: read
+jobs:
+  intel-ios-sdk:
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - name: Verify Intel host can compile arm64 iPhoneOS without product or credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          sw_vers -productVersion
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-version
+          printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/poolai-intel-sdk.c"
+          xcrun --sdk macosx clang -arch x86_64 "$RUNNER_TEMP/poolai-intel-sdk.c" -o "$RUNNER_TEMP/poolai-intel-sdk"
+          test "$(lipo -archs "$RUNNER_TEMP/poolai-intel-sdk")" = x86_64
+          "$RUNNER_TEMP/poolai-intel-sdk"
+          xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -c "$RUNNER_TEMP/poolai-intel-sdk.c" -o "$RUNNER_TEMP/poolai-intel-ios.o"
+          test "$(lipo -archs "$RUNNER_TEMP/poolai-intel-ios.o")" = arm64
+          echo 'INTEL_IOS_SDK_OK host=x86_64 target=arm64-apple-ios; not full product acceptance'
