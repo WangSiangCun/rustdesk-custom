@@ -1,0 +1,34 @@
+name: PoolAIDesk interpolation regression
+
+on:
+  push:
+    branches: [main, 'ci/interpolation-*']
+    paths:
+      - src/frame_interpolation.rs
+      - .github/workflows/poolai-interpolation-regression.yml
+  pull_request:
+    paths:
+      - src/frame_interpolation.rs
+      - .github/workflows/poolai-interpolation-regression.yml
+
+permissions:
+  contents: read
+
+jobs:
+  native-kernel:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - name: Verify native image kernel and worker lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          rustc --version --verbose
+          rustc --edition 2021 --test -O src/frame_interpolation.rs -o motion-tests.exe
+          ./motion-tests.exe --nocapture

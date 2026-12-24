@@ -15,6 +15,8 @@ mod server;
 pub use self::server::*;
 mod client;
 mod stream_tuning;
+#[cfg(any(feature = "flutter", test))]
+mod frame_interpolation;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;

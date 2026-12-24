@@ -583,6 +583,15 @@ class QualityMonitor extends StatelessWidget {
         ms == null ? '-' : '${ms.toStringAsFixed(2)} ms');
   }
 
+  Iterable<Widget> _interpolationRows() sync* {
+    final stats = qualityMonitorModel.data.interpolation;
+    if (stats == null || stats.state == 'Interpolation off') return;
+    yield _row(translate('Real frame submissions'), stats.real.toStringAsFixed(1));
+    yield _row(translate('Generated frame submissions'), stats.generated.toStringAsFixed(1));
+    yield _row(translate('Interpolation processing'), '${stats.workMs.toStringAsFixed(2)} ms');
+    yield _row(translate('Interpolation status'), translate(stats.state));
+  }
+
   Widget _row(String info, String? value, {Color? rightColor}) {
     return Row(
       children: [
@@ -616,6 +625,7 @@ class QualityMonitor extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       ..._streamRows(),
+                      ..._interpolationRows(),
                       _row(translate('Receive rate'),
                           qualityMonitorModel.data.speed ?? '-'),
                       _row(translate('Render FPS'),

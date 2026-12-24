@@ -1126,6 +1126,22 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
       },
       child: Text(translate('Show quality monitor'))));
+  if (isDesktop && isDefaultConn) {
+    const option = 'frame-interpolation';
+    final supported = bind.sessionGetCommonSync(
+        sessionId: sessionId, key: 'frame-interpolation-supported', param: '') == 'Y';
+    v.add(TToggleMenu(
+        value: bind.sessionGetCommonSync(
+            sessionId: sessionId, key: option, param: '') == 'Y',
+        onChanged: supported ? (value) async {
+          if (value == null) return;
+          await bind.sessionSetCommon(
+              sessionId: sessionId, key: option, value: value ? 'Y' : 'N');
+        } : null,
+        child: Tooltip(
+            message: translate('Interpolation buffers half a source frame and uses pixel-buffer decoding. It stops if processing is too slow.'),
+            child: Text(translate('2D frame interpolation (experimental)')))));
+  }
   // mute
   if (isDefaultConn && perms['audio'] != false) {
     final option = 'disable-audio';

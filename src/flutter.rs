@@ -50,6 +50,9 @@ const CORE_MAIN_EXIT_FAILURE: i32 = 1;
 
 pub type FlutterSession = Arc<Session<FlutterHandler>>;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod frame_interpolation;
+
 lazy_static::lazy_static! {
     pub(crate) static ref CUR_SESSION_ID: RwLock<SessionID> = Default::default(); // For desktop only
     static ref GLOBAL_EVENT_STREAM: RwLock<HashMap<String, StreamSink<String>>> = Default::default(); // rust to dart event channel
@@ -257,6 +260,7 @@ pub struct FlutterHandler {
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
+    frame_interpolation: Arc<crate::frame_interpolation::Controller>,
 }
 
 impl Default for FlutterHandler {
@@ -268,6 +272,7 @@ impl Default for FlutterHandler {
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
             ),
+            frame_interpolation: Default::default(),
         }
     }
 }
@@ -667,6 +672,18 @@ impl FlutterHandler {
         self.use_texture_render
             .store(crate::ui_interface::use_texture_render(), Ordering::Relaxed);
         self.display_rgbas.write().unwrap().clear();
+        if !self.use_texture_render.load(Ordering::Relaxed) {
+            self.frame_interpolation.disable();
+        }
+    }
+
+    fn frame_interpolation_status(&self) -> String {
+        let stats = self.frame_interpolation.statistics();
+        json!({
+            "enabled": self.frame_interpolation.enabled(),
+            "real": stats.real, "generated": stats.generated,
+            "work_ms": stats.work_ms, "state": stats.state,
+        }).to_string()
     }
 }
 
@@ -735,6 +752,7 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
+                ("interpolation", &self.frame_interpolation_status()),
             ],
             &[],
         );
@@ -870,6 +888,9 @@ impl InvokeUiSession for FlutterHandler {
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb) {
+        if self.try_frame_interpolation(display, rgba) {
+            return;
+        }
         let use_texture_render = self.use_texture_render.load(Ordering::Relaxed);
         self.on_rgba_flutter_texture_render(use_texture_render, display, rgba);
         if !use_texture_render {

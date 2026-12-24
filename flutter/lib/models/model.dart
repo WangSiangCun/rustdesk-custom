@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'stream_profile.dart';
+import 'frame_interpolation.dart';
 import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -3904,6 +3905,7 @@ class CursorModel with ChangeNotifier {
 }
 
 class QualityMonitorData {
+  FrameInterpolationStats? interpolation;
   StreamStats? stream;
   String? speed;
   String? fps;
@@ -3947,6 +3949,9 @@ class QualityMonitorModel with ChangeNotifier {
 
   updateQualityStatus(Map<String, dynamic> evt) {
     try {
+      if (evt.containsKey('interpolation')) {
+        _data.interpolation = FrameInterpolationStats.parse(evt['interpolation']);
+      }
       // Delay-only events also contain empty strings: keep the last video sample.
       if (evt['stream_stats'] != null && evt['stream_stats'] != '') {
         _data.stream = StreamStats.parse(evt['stream_stats']);

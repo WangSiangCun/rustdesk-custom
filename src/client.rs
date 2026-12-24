@@ -2682,6 +2682,7 @@ pub struct VideoHandler {
     _display: usize, // useful for debug
     fail_counter: usize,
     first_frame: bool,
+    frame_interpolation_enabled: bool,
 }
 
 impl VideoHandler {
@@ -2714,6 +2715,7 @@ impl VideoHandler {
             _display,
             fail_counter: 0,
             first_frame: true,
+            frame_interpolation_enabled: false,
         }
     }
 
@@ -2779,11 +2781,22 @@ impl VideoHandler {
         );
         #[cfg(target_os = "macos")]
         self.rgb.set_align(crate::get_dst_align_rgba());
-        let luid = Self::get_adapter_luid();
+        let luid = if self.frame_interpolation_enabled {
+            None
+        } else {
+            Self::get_adapter_luid()
+        };
         let format = format.unwrap_or(self.decoder.format());
         self.decoder = Decoder::new(format, luid);
         self.fail_counter = 0;
         self.first_frame = true;
+    }
+
+    fn set_frame_interpolation(&mut self, enabled: bool) {
+        if self.frame_interpolation_enabled != enabled {
+            self.frame_interpolation_enabled = enabled;
+            self.reset(None);
+        }
     }
 
     /// Start or stop screen record.
@@ -2864,6 +2877,7 @@ struct ConnToken {
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
+    pub(crate) frame_interpolation_enabled: Arc<std::sync::atomic::AtomicBool>,
     id: String,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
@@ -3496,7 +3510,8 @@ impl LoginConfigHandler {
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
         Decoder::supported_decodings(
             Some(&self.id),
-            use_texture_render(),
+            use_texture_render()
+                && !self.frame_interpolation_enabled.load(std::sync::atomic::Ordering::Relaxed),
             self.adapter_luid,
             &self.mark_unsupported,
         )
@@ -3958,7 +3973,8 @@ impl LoginConfigHandler {
     pub fn update_supported_decodings(&self) -> Message {
         let decoding = scrap::codec::Decoder::supported_decodings(
             Some(&self.id),
-            use_texture_render(),
+            use_texture_render()
+                && !self.frame_interpolation_enabled.load(std::sync::atomic::Ordering::Relaxed),
             self.adapter_luid,
             &self.mark_unsupported,
         );
@@ -4111,6 +4127,13 @@ pub fn start_video_thread<F, T>(
                             video_handler = Some(handler);
                         }
                         if let Some(handler) = video_handler.as_mut() {
+                            let interpolation = session.lc.read().unwrap().frame_interpolation_enabled
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            if interpolation != handler.frame_interpolation_enabled {
+                                handler.set_frame_interpolation(interpolation);
+                                session.update_supported_decodings();
+                                session.send(Data::Message(LoginConfigHandler::refresh()));
+                            }
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
@@ -4196,6 +4219,8 @@ pub fn start_video_thread<F, T>(
                     }
                     MediaData::Reset => {
                         if let Some(handler) = video_handler.as_mut() {
+                            handler.frame_interpolation_enabled = session.lc.read().unwrap().frame_interpolation_enabled
+                                .load(std::sync::atomic::Ordering::Relaxed);
                             handler.reset(None);
                         }
                     }

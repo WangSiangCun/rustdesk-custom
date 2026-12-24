@@ -3033,6 +3033,15 @@ pub fn main_set_common(_key: String, _value: String) {
 
 pub fn session_set_common(session_id: SessionID, key: String, value: String) {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if key == "frame-interpolation" && s.is_default() {
+            if let Err(error) = s.ui_handler.set_frame_interpolation(value == "Y") {
+                log::error!("Cannot start frame interpolation: {error}");
+            }
+            s.lc.write().unwrap().frame_interpolation_enabled = s.ui_handler.frame_interpolation_flag();
+            s.use_texture_render_changed();
+            return;
+        }
         if key == "continue-insecure-connection"
         {
             s.continue_insecure_connection(value == "Y");
@@ -3055,6 +3064,13 @@ pub fn session_get_common(
     #[allow(unused_variables)] param: String,
 ) -> Option<String> {
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if key == "frame-interpolation" || key == "frame-interpolation-supported" {
+            let enabled = if key == "frame-interpolation" {
+                s.ui_handler.frame_interpolation_enabled()
+            } else { s.is_default() && s.ui_handler.frame_interpolation_supported() };
+            return Some(if enabled { "Y" } else { "N" }.to_owned());
+        }
         let v = if key == "is_screenshot_supported" {
             s.is_screenshot_supported().to_string()
         } else if key == "login_method" {
