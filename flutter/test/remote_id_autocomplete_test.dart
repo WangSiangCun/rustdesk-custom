@@ -11,6 +11,8 @@ import 'package:provider/provider.dart';
 
 class _OutgoingClient extends Fake implements RustdeskImpl {
   @override
+  String mainGetBuildinOption({required String key, dynamic hint}) => '';
+  @override
   bool isOutgoingOnly({dynamic hint}) => true;
   @override
   bool isDisableAb({dynamic hint}) => true;
