@@ -66,6 +66,10 @@ const DXGI_RECOVERY_LIMIT: usize = 3;
 const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const GDI_RECOVERY_INITIAL_DELAY: Duration = Duration::from_secs(30);
+#[cfg(windows)]
+const GDI_RECOVERY_MAX_DELAY: Duration = Duration::from_secs(300);
 
 #[cfg(windows)]
 struct DxgiRecoveryState {
@@ -73,6 +77,8 @@ struct DxgiRecoveryState {
     window_started: Option<Instant>,
     restart_pending: bool,
     fallback_pending: bool,
+    gdi_retry_at: Option<Instant>,
+    gdi_retry_delay: Duration,
 }
 
 #[cfg(windows)]
@@ -83,6 +89,8 @@ impl DxgiRecoveryState {
             window_started: None,
             restart_pending: false,
             fallback_pending: false,
+            gdi_retry_at: None,
+            gdi_retry_delay: GDI_RECOVERY_INITIAL_DELAY,
         }
     }
 
@@ -110,6 +118,23 @@ impl DxgiRecoveryState {
 
     fn take_fallback_pending(&mut self) -> bool {
         std::mem::take(&mut self.fallback_pending)
+    }
+
+    fn retry_gdi(&mut self, now: Instant) -> bool {
+        let retry_at = self.gdi_retry_at.get_or_insert(now + self.gdi_retry_delay);
+        if now < *retry_at {
+            return false;
+        }
+        self.gdi_retry_delay = (self.gdi_retry_delay * 2).min(GDI_RECOVERY_MAX_DELAY);
+        self.gdi_retry_at = Some(now + self.gdi_retry_delay);
+        self.restart_pending = true;
+        self.fallback_pending = false;
+        true
+    }
+
+    fn capture_recovered(&mut self) {
+        self.gdi_retry_at = None;
+        self.gdi_retry_delay = GDI_RECOVERY_INITIAL_DELAY;
     }
 }
 
@@ -624,6 +649,15 @@ fn run(vs: VideoService) -> ResultType<()> {
         log::info!("disable dxgi with option, fall back to gdi");
         c.set_gdi();
     }
+    #[cfg(windows)]
+    let allow_dxgi_recovery = vs.source.is_monitor()
+        && !last_portable_service_running
+        && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+        && c._capturer_privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+        && scrap::codec::enable_directx_capture();
+    #[cfg(windows)]
+    let mut gdi_recovery_pending = allow_dxgi_recovery
+        && dxgi_recovery_state.lock().unwrap().gdi_retry_at.is_some();
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
@@ -761,6 +795,15 @@ fn run(vs: VideoService) -> ResultType<()> {
             log::info!("switch due to i444 changed");
             bail!("SWITCH");
         }
+        #[cfg(windows)]
+        if allow_dxgi_recovery
+            && c.is_gdi()
+            && dxgi_recovery_state.lock().unwrap().retry_gdi(Instant::now())
+        {
+            // Drop the old duplication before creating another for the same output.
+            log::info!("retry dxgi capture after gdi cooldown");
+            bail!("SWITCH");
+        }
         #[cfg(all(windows, feature = "vram"))]
         if c.is_gdi() && encoder.input_texture() {
             log::info!("changed to gdi when using vram");
@@ -859,6 +902,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
+                    #[cfg(windows)]
+                    if gdi_recovery_pending && !c.is_gdi() && encoder_warmed_up {
+                        gdi_recovery_pending = false;
+                        dxgi_recovery_state.lock().unwrap().capture_recovered();
+                        log::info!("dxgi capture recovered from gdi");
+                        #[cfg(feature = "vram")]
+                        {
+                            VRamEncoder::set_fallback_gdi(sp.name(), false);
+                            // Renegotiate only after a real DXGI frame has been encoded.
+                            bail!("SWITCH");
+                        }
+                    }
                 }
                 #[cfg(windows)]
                 {
@@ -1578,6 +1633,49 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn gdi_fallback_retries_after_cooldown_without_forcing_gdi_again() {
+        let mut recovery = super::DxgiRecoveryState::new();
+        let now = std::time::Instant::now();
+        for _ in 0..4 {
+            recovery.next_attempt();
+        }
+        assert!(!recovery.retry_gdi(now));
+        assert!(!recovery.retry_gdi(now + std::time::Duration::from_secs(29)));
+        assert!(recovery.retry_gdi(now + std::time::Duration::from_secs(30)));
+        assert!(recovery.take_restart_pending());
+        assert!(!recovery.take_fallback_pending());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persistent_gdi_failure_backs_off_to_five_minutes() {
+        let mut recovery = super::DxgiRecoveryState::new();
+        let now = std::time::Instant::now();
+        assert!(!recovery.retry_gdi(now));
+        for seconds in [30, 90, 210, 450, 750, 1050] {
+            let due = now + std::time::Duration::from_secs(seconds);
+            assert!(!recovery.retry_gdi(due - std::time::Duration::from_secs(1)));
+            assert!(recovery.retry_gdi(due));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovered_capture_resets_only_its_own_retry_cooldown() {
+        let mut recovered = super::DxgiRecoveryState::new();
+        let mut other_display = super::DxgiRecoveryState::new();
+        let now = std::time::Instant::now();
+        assert!(!recovered.retry_gdi(now));
+        assert!(!other_display.retry_gdi(now));
+        assert!(recovered.retry_gdi(now + std::time::Duration::from_secs(30)));
+        recovered.capture_recovered();
+        assert!(!recovered.retry_gdi(now + std::time::Duration::from_secs(40)));
+        assert!(other_display.retry_gdi(now + std::time::Duration::from_secs(40)));
+        assert!(!recovered.retry_gdi(now + std::time::Duration::from_secs(69)));
+        assert!(recovered.retry_gdi(now + std::time::Duration::from_secs(70)));
+    }
 
     #[cfg(windows)]
     #[test]
