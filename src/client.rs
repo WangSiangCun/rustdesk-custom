@@ -1153,6 +1153,7 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        let relay_type = crate::relay_transport(&relay_server_rr, use_ws());
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1167,7 +1168,7 @@ impl Client {
                                 Ok((
                                     conn,
                                     None,
-                                    if use_ws() { "WebSocket" } else { "Relay" },
+                                    relay_type,
                                     false,
                                 ))
                             }
@@ -1270,7 +1271,7 @@ impl Client {
                                 )
                                 .await?;
                                 conn = relay_conn;
-                                typ = if use_ws() { "WebSocket" } else { "Relay" };
+                                typ = relay_type;
                                 // The transport is now a relay: the WebRTC win it replaced must
                                 // not carry its direct flag into the return, or the relay is
                                 // reported P2P and the outer race treats it as one.
@@ -1601,7 +1602,7 @@ impl Client {
                     interface.update_direct(Some(false));
                     bail!("Failed to connect via relay server: {}", e);
                 }
-                typ = "Relay";
+                typ = crate::relay_transport(relay_server, use_ws());
                 direct = false;
             } else {
                 bail!("Failed to make direct connection to remote desktop");
@@ -1640,7 +1641,7 @@ impl Client {
                         {
                             Ok(pk) => {
                                 conn = relay_conn;
-                                typ = "Relay";
+                                typ = crate::relay_transport(relay_server, use_ws());
                                 direct = false;
                                 pk
                             }

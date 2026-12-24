@@ -2515,10 +2515,25 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+// Ordered trusted directory. The first entry is the fallback when all probes time out.
+pub(crate) const RELAY_NODES: &[(&str, &str)] = &[
+    ("43.153.170.115:21117", "东京一线"),
+    ("47.103.120.1:21117", "上海一线"),
+];
+
+pub(crate) fn relay_transport(host: &str, websocket: bool) -> &'static str {
+    if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+        if let Some((_, name)) = RELAY_NODES.iter().find(|(addr, _)| *addr == host) {
+            return name;
+        }
+    }
+    if websocket { "WebSocket" } else { "Relay" }
+}
+
 fn load_poolai_relay_settings() {
     config::DEFAULT_SETTINGS.write().unwrap().insert(
         keys::OPTION_RELAY_SERVER.to_owned(),
-        "43.153.170.115:21117".to_owned(),
+        String::new(),
     );
 }
 
@@ -2539,6 +2554,11 @@ pub fn load_custom_client() {
             .write()
             .unwrap()
             .insert(keys::OPTION_VIEW_STYLE.to_owned(), "adaptive".to_owned());
+        if let Ok(nodes) = serde_json::to_string(RELAY_NODES) {
+            if let Ok(mut settings) = config::BUILTIN_SETTINGS.write() {
+                settings.insert("poolai-relay-nodes".to_owned(), nodes);
+            }
+        }
         load_poolai_relay_settings();
         config::OVERWRITE_SETTINGS.write().unwrap().extend(
             [
@@ -3161,7 +3181,7 @@ mod tests {
     };
 
     #[test]
-    fn poolai_relay_setting_preserves_tokyo_default_but_is_editable() {
+    fn poolai_relay_setting_defaults_to_auto_and_is_editable() {
         let key = keys::OPTION_RELAY_SERVER.to_owned();
         let old_default = config::DEFAULT_SETTINGS.read().unwrap().get(&key).cloned();
         let old_fixed = config::OVERWRITE_SETTINGS.read().unwrap().get(&key).cloned();
@@ -3183,7 +3203,7 @@ mod tests {
             }
         }
         assert!(!fixed, "the existing relay selector must accept an explicit node");
-        assert_eq!(fallback.as_deref(), Some("43.153.170.115:21117"));
+        assert_eq!(fallback.as_deref(), Some(""));
     }
 
     #[test]

@@ -811,7 +811,7 @@ impl RendezvousMediator {
             return Ok(());
         }
         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
-        let relay_server = self.get_relay_server(fla.relay_server.clone());
+        let relay_server = self.connection_relay(fla.relay_server.clone()).await;
         remember_reported_relay(&relay_server, Instant::now());
         let relay = use_ws() || Config::is_proxy();
         let mut socket_addr_v6 = Default::default();
@@ -1160,7 +1160,7 @@ impl RendezvousMediator {
             )
             .await;
         }
-        let relay_server = self.get_relay_server(ph.relay_server);
+        let relay_server = self.connection_relay(ph.relay_server).await;
         remember_reported_relay(&relay_server, Instant::now());
         // for ensure, websocket go relay directly
         // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
@@ -1372,8 +1372,27 @@ impl RendezvousMediator {
         Ok(())
     }
 
+    async fn connection_relay(&self, provided: String) -> String {
+        if option_env!("POOLAI_CUSTOMER_BUILD") != Some("1") {
+            return self.get_relay_server(provided);
+        }
+        let fixed = Config::get_option("relay-server");
+        if crate::RELAY_NODES.iter().any(|(host, _)| *host == fixed) {
+            return fixed;
+        }
+        // Bound work even when several punch requests arrive at once.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let Ok(_slot) = SLOTS.try_acquire() else { return self.get_relay_server(provided) };
+        let key = crate::get_key(true).await;
+        select_relay(crate::RELAY_NODES, |host| relay_sample(host, &key))
+            .await.map(str::to_owned).unwrap_or_else(|| self.get_relay_server(provided))
+    }
+
     fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
         let mut relay_server = Config::get_option("relay-server");
+        if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") && !crate::RELAY_NODES.iter().any(|(addr, _)| *addr == relay_server) {
+            relay_server = crate::RELAY_NODES.first().map(|node| node.0.to_owned()).unwrap_or_default();
+        }
         if relay_server.is_empty() {
             relay_server = provided_by_rendezvous_server;
         }
@@ -1396,6 +1415,90 @@ impl RendezvousMediator {
         }
         Ok(())
     }
+}
+
+// A TCP handshake can terminate at a local proxy. Measure a paired hbbr payload instead.
+async fn relay_sample(host: &str, key: &str) -> Option<Duration> {
+    let sample = async {
+        let (mut a, mut b) = tokio::try_join!(connect_tcp(host, 900), connect_tcp(host, 900))?;
+        let mut request = Message::new();
+        request.set_request_relay(RequestRelay {
+            id: "poolai-synthetic-probe".into(),
+            uuid: Uuid::new_v4().to_string(),
+            licence_key: key.to_owned(),
+            ..Default::default()
+        });
+        tokio::try_join!(a.send(&request), b.send(&request))?;
+        // The relay switches from framed setup to forwarding after the pair joins.
+        // Avoid coalescing the first payload with the handshake on buffered proxies.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let nonce = Uuid::new_v4();
+        let start = Instant::now();
+        a.send_bytes(nonce.as_bytes().to_vec().into()).await?;
+        let reply = b.next().await.ok_or_else(|| anyhow::anyhow!("中继探测已断开"))??;
+        if &reply[..] != nonce.as_bytes() {
+            bail!("中继探测响应不匹配");
+        }
+        Ok::<_, anyhow::Error>(start.elapsed())
+    };
+    let result = tokio::time::timeout(Duration::from_millis(900), sample).await.ok()?;
+    result.ok()
+}
+
+async fn select_relay<F: std::future::Future<Output = Option<Duration>>>(
+    nodes: &[(&'static str, &str)],
+    probe: impl Fn(&'static str) -> F,
+) -> Option<&'static str> {
+    use hbb_common::futures::{stream, StreamExt};
+    let tasks: Vec<_> = nodes.iter().enumerate().map(|(index, &(host, _))| {
+        let sample = probe(host);
+        async move { sample.await.map(|delay| (delay, index, host)) }
+    }).collect();
+    let probes = stream::iter(tasks).buffer_unordered(4);
+    tokio::pin!(probes);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(950);
+    let mut best = None;
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, probes.next()).await {
+        if let Some(candidate) = result {
+            if best.map_or(true, |prior| candidate < prior) {
+                best = Some(candidate);
+            }
+        }
+    }
+    best.map(|(_, _, host)| host).or_else(|| nodes.first().map(|node| node.0))
+}
+
+#[tokio::test]
+#[ignore = "仅在显式验证正式中继时运行，使用合成配对，不连接设备"]
+async fn verify_live_poolai_routes() {
+    assert_eq!(option_env!("POOLAI_CUSTOMER_BUILD"), Some("1"));
+    crate::load_custom_client();
+    let key = crate::get_key(true).await;
+    for &(host, label) in crate::RELAY_NODES {
+        let sample = relay_sample(host, &key).await;
+        println!("{} {:?}", label, sample);
+        assert!(sample.is_some());
+        assert_eq!(crate::relay_transport(host, false), label);
+    }
+    let selected = select_relay(crate::RELAY_NODES, |host| relay_sample(host, &key)).await;
+    assert!(selected.is_some());
+    if let Some(host) = selected {
+        println!("本次选择：{}", crate::relay_transport(host, false));
+    }
+}
+
+#[tokio::test]
+async fn relay_selection_rechecks_each_connection() {
+    let nodes = [("jp", "东京"), ("cn", "上海"), ("new", "新增")];
+    for (times, expected) in [([Some(30), Some(10), None], "cn"), ([Some(20), Some(50), None], "jp"),
+        ([None, None, Some(10)], "new"), ([None, None, None], "jp")] {
+        let actual = select_relay(&nodes, |host| async move {
+            times[match host { "jp" => 0, "cn" => 1, _ => 2 }].map(Duration::from_millis)
+        }).await;
+        assert_eq!(actual, Some(expected));
+    }
+    assert_eq!(select_relay(&nodes[1..2], |_| async { None }).await, Some("cn"));
+    assert_eq!(select_relay(&[], |_| async { None }).await, None);
 }
 
 fn get_direct_port() -> i32 {

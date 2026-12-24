@@ -1025,6 +1025,25 @@ pub fn main_get_error() -> String {
 }
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if key == "relay-server" && option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+        if !value.is_empty() && !crate::RELAY_NODES.iter().any(|node| node.0 == value) {
+            hbb_common::bail!("线路已下线，请重新选择");
+        }
+        let mut options = crate::ipc::get_options();
+        if value.is_empty() {
+            options.remove(&key);
+        } else {
+            options.insert(key.clone(), value.clone());
+        }
+        crate::ipc::set_options(options)?;
+        let confirmed = crate::ipc::get_options();
+        ui_interface::refresh_options();
+        if confirmed.get(&key).map(String::as_str).unwrap_or_default() != value {
+            hbb_common::bail!("中继线路未保存");
+        }
+        return Ok(());
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION

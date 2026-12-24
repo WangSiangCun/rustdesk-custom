@@ -2966,6 +2966,12 @@ bool get kUseCompatibleUiMode =>
 
 bool get isWin10 => windowsBuildNumber.windowsVersion == WindowsTarget.w10;
 
+Map<String, String> get poolRelayNodes {
+  final value = bind.mainGetBuildinOption(key: 'poolai-relay-nodes');
+  if (value.isEmpty) return const {};
+  return {for (final node in jsonDecode(value) as List) node[0] as String: node[1] as String};
+}
+
 class ServerConfig {
   late String idServer;
   late String relayServer;
@@ -3654,7 +3660,7 @@ Future<bool> setServerConfig(
     controllers[3].text = config.key;
   }
   // id
-  if (config.idServer.isNotEmpty && errMsgs != null) {
+  if (!isPoolDesk && config.idServer.isNotEmpty && errMsgs != null) {
     errMsgs[0].value = translate(await bind.mainTestIfValidServer(
         server: config.idServer, testWithProxy: true));
     if (errMsgs[0].isNotEmpty) {
@@ -3681,11 +3687,28 @@ Future<bool> setServerConfig(
   final oldApiServer = await bind.mainGetApiServer();
 
   // should set one by one
-  await bind.mainSetOption(
-      key: 'custom-rendezvous-server', value: config.idServer);
-  await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
+  if (!isPoolDesk) {
+    await bind.mainSetOption(
+        key: 'custom-rendezvous-server', value: config.idServer);
+  }
+  if (isPoolDesk && config.relayServer.isNotEmpty &&
+      !poolRelayNodes.containsKey(config.relayServer)) {
+    if (errMsgs != null) errMsgs[1].value = '原线路已下线，请选择自动或其他线路。';
+    return false;
+  }
+  try {
+    await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
+  } catch (_) {
+    if (errMsgs != null) errMsgs[1].value = '线路保存失败，请检查服务状态后重试。';
+    return false;
+  }
+  if (isPoolDesk &&
+      await bind.mainGetOption(key: 'relay-server') != config.relayServer) {
+    if (errMsgs != null) errMsgs[1].value = '线路未保存，请检查服务状态后重试。';
+    return false;
+  }
   await bind.mainSetOption(key: 'api-server', value: config.apiServer);
-  await bind.mainSetOption(key: 'key', value: config.key);
+  if (!isPoolDesk) await bind.mainSetOption(key: 'key', value: config.key);
   final newApiServer = await bind.mainGetApiServer();
   if (oldApiServer.isNotEmpty &&
       oldApiServer != newApiServer &&

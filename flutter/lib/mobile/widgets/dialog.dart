@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:get/get.dart';
 
 import '../../common.dart';
+import '../../common/widgets/poolai_desk_account.dart' show isPoolDesk;
 import '../../models/platform_model.dart';
 
 void _showSuccess() {
@@ -75,6 +76,7 @@ void showServerSettingsWithValue(
   var isInProgress = false;
   final idCtrl = TextEditingController(text: serverConfig.idServer);
   final relayCtrl = TextEditingController(text: serverConfig.relayServer);
+  final nodes = {'': '自动选择', if (isPoolDesk) ...poolRelayNodes};
   final apiCtrl = TextEditingController(text: serverConfig.apiServer);
   final keyCtrl = TextEditingController(text: serverConfig.key);
 
@@ -91,6 +93,7 @@ void showServerSettingsWithValue(
 
   dialogManager.show((setState, close, context) {
     Future<bool> submit() async {
+      if (isInProgress) return false;
       setState(() {
         isInProgress = true;
       });
@@ -156,10 +159,36 @@ void showServerSettingsWithValue(
           child: Obx(() => Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  buildField(translate('ID Server'), idCtrl, idServerMsg.value,
-                      autofocus: true),
+                  if (isPoolDesk)
+                    const Text('设备注册服务器和验证公钥由系统管理，无需修改。')
+                  else
+                    buildField(translate('ID Server'), idCtrl, idServerMsg.value,
+                        autofocus: true),
                   SizedBox(height: 8),
-                  if (!isIOS && !isWeb) ...[
+                  if (isPoolDesk) ...[
+                    ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: relayCtrl,
+                      builder: (_, value, __) => DropdownButton<String>(
+                        isExpanded: true,
+                        value: value.text,
+                        items: [
+                          for (final node in nodes.entries)
+                            DropdownMenuItem(value: node.key, child: Text(node.value)),
+                          if (!nodes.containsKey(value.text))
+                            DropdownMenuItem(value: value.text, enabled: false, child: const Text('原线路已下线，当前自动选择')),
+                        ],
+                        onChanged: isInProgress ? null : (node) {
+                          if (node == null) return;
+                          relayServerMsg.value = '';
+                          relayCtrl.text = node;
+                        },
+                      ),
+                    ),
+                    const Text('作为被控端时，每次新连接自动测速选中继。手动指定后固定使用该线路，已有连接不变。'),
+                    if (relayServerMsg.value.isNotEmpty)
+                      Text(relayServerMsg.value, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                    const SizedBox(height: 8),
+                  ] else if (!isIOS && !isWeb) ...[
                     buildField(translate('Relay Server'), relayCtrl,
                         relayServerMsg.value),
                     SizedBox(height: 8),
@@ -190,7 +219,7 @@ void showServerSettingsWithValue(
                     ),
                   ),
                   SizedBox(height: 8),
-                  buildField('Key', keyCtrl, ''),
+                  if (!isPoolDesk) buildField('Key', keyCtrl, ''),
                   if (isInProgress)
                     Padding(
                       padding: EdgeInsets.only(top: 8),

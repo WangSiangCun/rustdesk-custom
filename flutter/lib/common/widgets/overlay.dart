@@ -11,6 +11,7 @@ import '../../desktop/widgets/tabbar_widget.dart';
 import '../../models/chat_model.dart';
 import '../../models/model.dart';
 import 'chat_page.dart';
+import 'poolai_desk_account.dart' show isPoolDesk;
 
 class DraggableChatWindow extends StatelessWidget {
   const DraggableChatWindow(
@@ -611,6 +612,15 @@ class QualityMonitor extends StatelessWidget {
     );
   }
 
+  String get _currentRoute {
+    final model = qualityMonitorModel.parent.target?.ffiModel;
+    if (model == null || model.direct == null) return '正在确认';
+    if (model.direct == true) return '设备直连';
+    final transport = model.cachedPeerData.streamType;
+    if (transport.startsWith('WebRTC')) return '实时通信中继';
+    return poolRelayNodes.containsValue(transport) ? transport : '其他中继';
+  }
+
   @override
   Widget build(BuildContext context) => ChangeNotifierProvider.value(
       value: qualityMonitorModel,
@@ -624,6 +634,7 @@ class QualityMonitor extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      if (isPoolDesk) _row('当前线路', _currentRoute),
                       ..._streamRows(),
                       ..._interpolationRows(),
                       _row(translate('Receive rate'),
