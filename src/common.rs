@@ -2521,13 +2521,13 @@ pub(crate) const RELAY_NODES: &[(&str, &str)] = &[
     ("47.103.120.1:21117", "上海一线"),
 ];
 
-pub(crate) fn relay_transport(host: &str, websocket: bool) -> &'static str {
-    if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
-        if let Some((_, name)) = RELAY_NODES.iter().find(|(addr, _)| *addr == host) {
-            return name;
+pub(crate) fn relay_transport(host: &str, transport: &str) -> String {
+    if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") && matches!(transport, "Relay" | "WebSocket") {
+        if let Some((_, name)) = crate::relay_directory::nodes().into_iter().find(|(addr, _)| addr == host) {
+            return format!("中继·{name}");
         }
     }
-    if websocket { "WebSocket" } else { "Relay" }
+    transport.to_owned()
 }
 
 fn load_poolai_relay_settings() {
@@ -2554,11 +2554,7 @@ pub fn load_custom_client() {
             .write()
             .unwrap()
             .insert(keys::OPTION_VIEW_STYLE.to_owned(), "adaptive".to_owned());
-        if let Ok(nodes) = serde_json::to_string(RELAY_NODES) {
-            if let Ok(mut settings) = config::BUILTIN_SETTINGS.write() {
-                settings.insert("poolai-relay-nodes".to_owned(), nodes);
-            }
-        }
+        let _ = crate::relay_directory::nodes();
         load_poolai_relay_settings();
         config::OVERWRITE_SETTINGS.write().unwrap().extend(
             [
@@ -2775,6 +2771,9 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
+    if key == "poolai-relay-nodes" && option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+        return serde_json::to_string(&crate::relay_directory::nodes()).unwrap_or_default();
+    }
     config::BUILTIN_SETTINGS
         .read()
         .unwrap()

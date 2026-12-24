@@ -270,7 +270,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let stream_type = if peer.webrtc_remote_ipv6().await.unwrap_or(false) {
                     "WebRTC/IPv6"
                 } else {
-                    stream_type
+                    stream_type.as_str()
                 };
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready

@@ -320,6 +320,15 @@ impl RendezvousMediator {
             }
         }
         crate::hbbs_http::sync::start();
+        if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+            // Keep the host ready after long idle periods, without waiting on the API at dial time.
+            tokio::spawn(async {
+                loop {
+                    let _ = crate::relay_directory::nodes();
+                    tokio::time::sleep(Duration::from_secs(100)).await;
+                }
+            });
+        }
         #[cfg(target_os = "windows")]
         if crate::platform::is_installed() && crate::is_server() {
             crate::updater::start_auto_update();
@@ -1377,21 +1386,26 @@ impl RendezvousMediator {
             return self.get_relay_server(provided);
         }
         let fixed = Config::get_option("relay-server");
-        if crate::RELAY_NODES.iter().any(|(host, _)| *host == fixed) {
+        let directory = crate::relay_directory::nodes();
+        if directory.iter().any(|(host, _)| *host == fixed) {
             return fixed;
         }
         // Bound work even when several punch requests arrive at once.
         static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
         let Ok(_slot) = SLOTS.try_acquire() else { return self.get_relay_server(provided) };
         let key = crate::get_key(true).await;
-        select_relay(crate::RELAY_NODES, |host| relay_sample(host, &key))
+        let nodes: Vec<_> = directory.iter().map(|(addr, name)| (addr.as_str(), name.as_str())).collect();
+        select_relay(&nodes, |host| relay_sample(host, &key))
             .await.map(str::to_owned).unwrap_or_else(|| self.get_relay_server(provided))
     }
 
     fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
         let mut relay_server = Config::get_option("relay-server");
-        if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") && !crate::RELAY_NODES.iter().any(|(addr, _)| *addr == relay_server) {
-            relay_server = crate::RELAY_NODES.first().map(|node| node.0.to_owned()).unwrap_or_default();
+        if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
+            let nodes = crate::relay_directory::nodes();
+            if !nodes.iter().any(|(addr, _)| *addr == relay_server) {
+                relay_server = nodes.first().map(|node| node.0.clone()).unwrap_or_default();
+            }
         }
         if relay_server.is_empty() {
             relay_server = provided_by_rendezvous_server;
@@ -1419,7 +1433,7 @@ impl RendezvousMediator {
 
 // A TCP handshake can terminate at a local proxy. Measure a paired hbbr payload instead.
 async fn relay_sample(host: &str, key: &str) -> Option<Duration> {
-    let sample = async {
+    let sample = || async {
         let (mut a, mut b) = tokio::try_join!(connect_tcp(host, 900), connect_tcp(host, 900))?;
         let mut request = Message::new();
         request.set_request_relay(RequestRelay {
@@ -1435,20 +1449,33 @@ async fn relay_sample(host: &str, key: &str) -> Option<Duration> {
         let nonce = Uuid::new_v4();
         let start = Instant::now();
         a.send_bytes(nonce.as_bytes().to_vec().into()).await?;
-        let reply = b.next().await.ok_or_else(|| anyhow::anyhow!("中继探测已断开"))??;
+        let reply = loop {
+            let bytes = b.next().await.ok_or_else(|| anyhow::anyhow!("中继探测已断开"))??;
+            if !bytes.is_empty() { break bytes; }
+        };
         if &reply[..] != nonce.as_bytes() {
             bail!("中继探测响应不匹配");
         }
         Ok::<_, anyhow::Error>(start.elapsed())
     };
-    let result = tokio::time::timeout(Duration::from_millis(900), sample).await.ok()?;
-    result.ok()
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    for _ in 0..2 {
+        match tokio::time::timeout_at(deadline, sample()).await {
+            Ok(Ok(delay)) => return Some(delay),
+            Ok(Err(error)) => {
+                #[cfg(test)] eprintln!("探测未确认：{error}");
+                #[cfg(not(test))] let _ = error;
+            }
+            Err(_) => break,
+        }
+    }
+    None
 }
 
-async fn select_relay<F: std::future::Future<Output = Option<Duration>>>(
-    nodes: &[(&'static str, &str)],
-    probe: impl Fn(&'static str) -> F,
-) -> Option<&'static str> {
+async fn select_relay<'a, F: std::future::Future<Output = Option<Duration>>>(
+    nodes: &[(&'a str, &str)],
+    probe: impl Fn(&'a str) -> F,
+) -> Option<&'a str> {
     use hbb_common::futures::{stream, StreamExt};
     let tasks: Vec<_> = nodes.iter().enumerate().map(|(index, &(host, _))| {
         let sample = probe(host);
@@ -1456,10 +1483,14 @@ async fn select_relay<F: std::future::Future<Output = Option<Duration>>>(
     }).collect();
     let probes = stream::iter(tasks).buffer_unordered(4);
     tokio::pin!(probes);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(950);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_millis(950);
     let mut best = None;
     while let Ok(Some(result)) = tokio::time::timeout_at(deadline, probes.next()).await {
         if let Some(candidate) = result {
+            // A dead backup must not cost another full probe timeout on every connection.
+            if best.is_none() && nodes.len() <= 4 {
+                deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(65));
+            }
             if best.map_or(true, |prior| candidate < prior) {
                 best = Some(candidate);
             }
@@ -1478,12 +1509,12 @@ async fn verify_live_poolai_routes() {
         let sample = relay_sample(host, &key).await;
         println!("{} {:?}", label, sample);
         assert!(sample.is_some());
-        assert_eq!(crate::relay_transport(host, false), label);
+        assert_eq!(crate::relay_transport(host, "Relay"), format!("中继·{label}"));
     }
     let selected = select_relay(crate::RELAY_NODES, |host| relay_sample(host, &key)).await;
     assert!(selected.is_some());
     if let Some(host) = selected {
-        println!("本次选择：{}", crate::relay_transport(host, false));
+        println!("本次选择：{}", crate::relay_transport(host, "Relay"));
     }
 }
 
@@ -1499,6 +1530,11 @@ async fn relay_selection_rechecks_each_connection() {
     }
     assert_eq!(select_relay(&nodes[1..2], |_| async { None }).await, Some("cn"));
     assert_eq!(select_relay(&[], |_| async { None }).await, None);
+    // A healthy alternative wins even if the first endpoint never replies.
+    let stalled = select_relay(&nodes[..2], |host| async move {
+        if host == "jp" { std::future::pending().await } else { Some(Duration::from_millis(20)) }
+    });
+    assert!(matches!(tokio::time::timeout(Duration::from_millis(500), stalled).await, Ok(Some("cn"))));
 }
 
 fn get_direct_port() -> i32 {

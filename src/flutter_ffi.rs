@@ -1027,7 +1027,7 @@ pub fn main_get_error() -> String {
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if key == "relay-server" && option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
-        if !value.is_empty() && !crate::RELAY_NODES.iter().any(|node| node.0 == value) {
+        if !value.is_empty() && !crate::relay_directory::nodes().iter().any(|node| node.0 == value) {
             hbb_common::bail!("线路已下线，请重新选择");
         }
         let mut options = crate::ipc::get_options();

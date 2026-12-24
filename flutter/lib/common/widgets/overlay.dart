@@ -618,7 +618,7 @@ class QualityMonitor extends StatelessWidget {
     if (model.direct == true) return '设备直连';
     final transport = model.cachedPeerData.streamType;
     if (transport.startsWith('WebRTC')) return '实时通信中继';
-    return poolRelayNodes.containsValue(transport) ? transport : '其他中继';
+    return transport.startsWith('中继·') ? transport.substring(3) : '其他中继';
   }
 
   @override

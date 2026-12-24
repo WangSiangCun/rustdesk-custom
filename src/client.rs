@@ -399,7 +399,7 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            String,
         ),
         (i32, String),
     )> {
@@ -444,7 +444,7 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            String,
         ),
         (i32, String),
         bool,
@@ -461,7 +461,7 @@ impl Client {
                     true,
                     None,
                     None,
-                    "TCP",
+                    "TCP".to_owned(),
                 ),
                 (0, "".to_owned()),
                 false,
@@ -475,7 +475,7 @@ impl Client {
                     true,
                     None,
                     None,
-                    "TCP",
+                    "TCP".to_owned(),
                 ),
                 (0, "".to_owned()),
                 false,
@@ -840,7 +840,7 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            String,
         ),
         (i32, String),
         bool,
@@ -1153,7 +1153,7 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let relay_type = crate::relay_transport(&relay_server_rr, use_ws());
+                        let relay_type = if use_ws() { "WebSocket" } else { "Relay" };
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1247,7 +1247,7 @@ impl Client {
                                 drop(webrtc_guard.take());
                                 let mut relay_conn = Self::request_relay(
                                     &peer,
-                                    relay_server_rr,
+                                    relay_server_rr.clone(),
                                     &rendezvous_server,
                                     !signed_id_pk.is_empty(),
                                     &key,
@@ -1289,7 +1289,7 @@ impl Client {
                             }
                         }
                         return Ok((
-                            (conn, direct, pk, kcp, typ),
+                            (conn, direct, pk, kcp, crate::relay_transport(&relay_server_rr, typ)),
                             (feedback, rendezvous_server),
                             false,
                         ));
@@ -1450,7 +1450,7 @@ impl Client {
         bool,
         Option<Vec<u8>>,
         Option<KcpStream>,
-        &'static str,
+        String,
     )> {
         // Guard the offerer for the whole of connect(): any early return — cancellation during the
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
@@ -1602,7 +1602,7 @@ impl Client {
                     interface.update_direct(Some(false));
                     bail!("Failed to connect via relay server: {}", e);
                 }
-                typ = crate::relay_transport(relay_server, use_ws());
+                typ = if use_ws() { "WebSocket" } else { "Relay" };
                 direct = false;
             } else {
                 bail!("Failed to make direct connection to remote desktop");
@@ -1641,7 +1641,7 @@ impl Client {
                         {
                             Ok(pk) => {
                                 conn = relay_conn;
-                                typ = crate::relay_transport(relay_server, use_ws());
+                                typ = if use_ws() { "WebSocket" } else { "Relay" };
                                 direct = false;
                                 pk
                             }
@@ -1682,7 +1682,7 @@ impl Client {
             }
         }
         log::debug!("{} punch secure_connection ok", punch_type);
-        Ok((conn, direct, pk, kcp, typ))
+        Ok((conn, direct, pk, kcp, crate::relay_transport(relay_server, typ)))
     }
 
     /// Establish secure connection with the server.
