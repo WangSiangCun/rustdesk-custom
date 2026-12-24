@@ -904,7 +904,7 @@ jobs:
   build-rustdesk-ios:
     if: ${{ (!inputs.poolai-candidate || inputs.poolai-ios) && inputs.upload-artifact }}
     name: build rustdesk ios ipa
-    runs-on: ${{ inputs.poolai-candidate && 'macos-15' || matrix.job.os }}
+    runs-on: ${{ inputs.poolai-candidate && 'macos-15-intel' || matrix.job.os }}
     concurrency:
       group: ${{ inputs.poolai-candidate && format('poolaidesk-apple-{0}', github.ref) || format('apple-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.job.target) }}
       cancel-in-progress: false
