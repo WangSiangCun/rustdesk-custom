@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const URL: &str = "https://poolai.chat/api/v1/settings/desk-relays";
+const URL: &str = "https://poolai.chat/api/v1/desk/relays";
 type Nodes = Vec<(String, String)>;
 #[derive(Deserialize)]
 struct Directory {
