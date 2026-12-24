@@ -2515,6 +2515,13 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+fn load_poolai_relay_settings() {
+    config::DEFAULT_SETTINGS.write().unwrap().insert(
+        keys::OPTION_RELAY_SERVER.to_owned(),
+        "43.153.170.115:21117".to_owned(),
+    );
+}
+
 pub fn load_custom_client() {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "android", target_os = "ios"))]
     if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
@@ -2532,10 +2539,10 @@ pub fn load_custom_client() {
             .write()
             .unwrap()
             .insert(keys::OPTION_VIEW_STYLE.to_owned(), "adaptive".to_owned());
+        load_poolai_relay_settings();
         config::OVERWRITE_SETTINGS.write().unwrap().extend(
             [
                 (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, "43.153.170.115:21116"),
-                (keys::OPTION_RELAY_SERVER, "43.153.170.115:21117"),
                 (keys::OPTION_KEY, "izdZmXyArP0CnMQGVvRAb2wvoRkR7dyizvUNaJ0yeCM="),
                 (keys::OPTION_APPROVE_MODE, "click"),
                 (keys::OPTION_DIRECT_SERVER, "N"),
@@ -3152,6 +3159,32 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn poolai_relay_setting_preserves_tokyo_default_but_is_editable() {
+        let key = keys::OPTION_RELAY_SERVER.to_owned();
+        let old_default = config::DEFAULT_SETTINGS.read().unwrap().get(&key).cloned();
+        let old_fixed = config::OVERWRITE_SETTINGS.read().unwrap().get(&key).cloned();
+        load_poolai_relay_settings();
+        let fixed = crate::ui_interface::is_option_fixed(&key);
+        let fallback = config::DEFAULT_SETTINGS.read().unwrap().get(&key).cloned();
+        for (settings, original) in [
+            (&*config::DEFAULT_SETTINGS, old_default),
+            (&*config::OVERWRITE_SETTINGS, old_fixed),
+        ] {
+            let mut settings = settings.write().unwrap();
+            match original {
+                Some(value) => {
+                    settings.insert(key.clone(), value);
+                }
+                None => {
+                    settings.remove(&key);
+                }
+            }
+        }
+        assert!(!fixed, "the existing relay selector must accept an explicit node");
+        assert_eq!(fallback.as_deref(), Some("43.153.170.115:21117"));
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {
