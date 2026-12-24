@@ -863,5 +863,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Interpolation stopped: source timing", "源帧时序不适用，插帧已停止"),
         ("Interpolation stopped: processing budget", "处理超出预算，插帧已停止"),
         ("Interpolation stopped: unsupported image", "画面格式不受支持，插帧已停止"),
+        ("Interpolation bypass: source frame interval too short", "源帧间隔过短，暂不插帧"),
+        ("Interpolation bypass: source frame interval too long", "源帧间隔过长，暂不插帧"),
+        ("Interpolation bypass: frame queue delay", "新帧等待超时，暂不插帧"),
+        ("Interpolation bypass: display or size changed", "显示器或尺寸变化，暂不插帧"),
+        ("Interpolation requires texture rendering and a single-display, single-window session. It buffers half a source frame. Timing gaps are bypassed; processing overload stops it.", "请先开启纹理渲染，并使用单显示器、单窗口会话。插帧增加半个源帧间隔的缓冲；到帧时序不适用时暂时跳过，恢复后自动继续；处理超时则停止。"),
     ].iter().cloned().collect();
 }

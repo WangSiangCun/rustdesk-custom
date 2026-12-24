@@ -398,6 +398,7 @@ impl Controller {
         c.generated = 0;
         c.sample.real = 0.0;
         c.sample.generated = 0.0;
+        c.sample.work_ms = 0.0;
     }
 
     pub fn enable<F>(&self, mut render: F) -> std::io::Result<()>
@@ -427,12 +428,24 @@ impl Controller {
                     let interval = old
                         .as_ref()
                         .map(|p| current.received.saturating_duration_since(p.received));
-                    let eligible = old.as_ref().is_some_and(|p| {
-                        p.layout == current.layout && p.display == current.display
-                    }) && interval.is_some_and(|t| {
-                        t >= Duration::from_millis(24) && t <= Duration::from_millis(83)
-                    }) && current.received.elapsed() < Duration::from_millis(12);
-                    if let Some(old) = old.filter(|_| eligible) {
+                    let bypass = match (old.as_ref(), interval) {
+                        (Some(p), Some(_))
+                            if p.layout != current.layout || p.display != current.display =>
+                        {
+                            Some("Interpolation bypass: display or size changed")
+                        }
+                        (_, Some(t)) if t < Duration::from_millis(24) => {
+                            Some("Interpolation bypass: source frame interval too short")
+                        }
+                        (_, Some(t)) if t > Duration::from_millis(83) => {
+                            Some("Interpolation bypass: source frame interval too long")
+                        }
+                        (_, Some(_)) if current.received.elapsed() >= Duration::from_millis(12) => {
+                            Some("Interpolation bypass: frame queue delay")
+                        }
+                        _ => None,
+                    };
+                    if let Some(old) = old.filter(|_| bypass.is_none()) {
                         let start = Instant::now();
                         let result = midpoint(
                             &old.pixels,
@@ -484,14 +497,12 @@ impl Controller {
                             }
                             _ => {}
                         }
-                    } else if interval.is_some() {
-                        counters.lock().unwrap().sample.state =
-                            "Interpolation stopped: source timing";
-                        if enabled.load(Ordering::Acquire) && render(&mut current) {
-                            counters.lock().unwrap().real += 1;
-                        }
-                        enabled.store(false, Ordering::Release);
-                        break;
+                    } else if let Some(reason) = bypass {
+                        // Timing jitter and idle desktops are temporary. Forward the real
+                        // frame below and retain it so the next eligible pair can recover.
+                        let mut c = counters.lock().unwrap();
+                        c.sample.state = reason;
+                        c.sample.work_ms = 0.0;
                     }
                     if enabled.load(Ordering::Acquire) && render(&mut current) {
                         counters.lock().unwrap().real += 1;
@@ -724,5 +735,70 @@ mod tests {
             midpoint(&old[..4], &old, layout, deadline, &mut Vec::new()),
             Midpoint::Unsupported
         ));
+    }
+
+    #[test]
+    fn source_jitter_idle_and_display_changes_preserve_real_frame_delivery() {
+        let controller = Controller::default();
+        let (sent, received) = mpsc::channel();
+        controller
+            .enable(move |frame| {
+                sent.send(frame.pixels[0]).unwrap();
+                true
+            })
+            .unwrap();
+        let layout = Layout {
+            width: 64,
+            height: 64,
+            stride: 256,
+        };
+        // Already-aged timestamps make the queue-delay case deterministic;
+        // this test never waits for a frame-rate clock or processing budget.
+        let base = Instant::now() - Duration::from_secs(10);
+        let cases = [
+            (0, 0, "Waiting for real frames"),
+            (
+                2,
+                0,
+                "Interpolation bypass: source frame interval too short",
+            ),
+            (
+                200,
+                0,
+                "Interpolation bypass: source frame interval too long",
+            ),
+            (233, 0, "Interpolation bypass: frame queue delay"),
+            (266, 1, "Interpolation bypass: display or size changed"),
+        ];
+        for (index, (offset, display, state)) in cases.into_iter().enumerate() {
+            controller
+                .worker
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .sender
+                .as_ref()
+                .unwrap()
+                .send(Frame {
+                    pixels: vec![index as u8; layout.stride * layout.height],
+                    layout,
+                    align: 4,
+                    display,
+                    received: base + Duration::from_millis(offset),
+                })
+                .unwrap();
+            assert_eq!(
+                received.recv_timeout(Duration::from_secs(2)).unwrap(),
+                index as u8
+            );
+            assert_eq!(controller.statistics().state, state);
+            assert!(
+                controller.enabled(),
+                "a transient timing condition must not end interpolation"
+            );
+        }
+        controller.disable();
+        assert!(!controller.enabled());
     }
 }

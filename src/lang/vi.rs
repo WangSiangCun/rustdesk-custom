@@ -861,5 +861,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Interpolation stopped: source timing", ""),
         ("Interpolation stopped: processing budget", ""),
         ("Interpolation stopped: unsupported image", ""),
+        ("Interpolation bypass: source frame interval too short", ""),
+        ("Interpolation bypass: source frame interval too long", ""),
+        ("Interpolation bypass: frame queue delay", ""),
+        ("Interpolation bypass: display or size changed", ""),
+        ("Interpolation requires texture rendering and a single-display, single-window session. It buffers half a source frame. Timing gaps are bypassed; processing overload stops it.", ""),
     ].iter().cloned().collect();
 }

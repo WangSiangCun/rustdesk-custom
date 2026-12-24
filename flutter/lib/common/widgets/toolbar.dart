@@ -1139,7 +1139,7 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
               sessionId: sessionId, key: option, value: value ? 'Y' : 'N');
         } : null,
         child: Tooltip(
-            message: translate('Interpolation buffers half a source frame and uses pixel-buffer decoding. It stops if processing is too slow.'),
+            message: translate('Interpolation requires texture rendering and a single-display, single-window session. It buffers half a source frame. Timing gaps are bypassed; processing overload stops it.'),
             child: Text(translate('2D frame interpolation (experimental)')))));
   }
   // mute
