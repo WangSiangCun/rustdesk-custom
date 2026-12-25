@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-python3 -B -m unittest -v test_agent test_rollout
+python3 -B -m unittest discover -s . -v
 systemd-analyze verify poolaidesk-quality.service
 root=$PWD
 mkdir -p out

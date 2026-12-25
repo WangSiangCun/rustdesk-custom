@@ -158,13 +158,34 @@ async fn probe(addr: SocketAddrV4) -> Option<Quality> {
     Quality::summarize(addr.ip().octets(), samples, load)
 }
 pub(crate) async fn attach(fields: &mut SpecialFields) {
+    attach_with(
+        fields,
+        option_env!("POOLAI_CUSTOMER_BUILD") == Some("1"),
+        || Config::is_proxy() || use_ws(),
+        || {
+            (
+                crate::relay_directory::nodes().len(),
+                crate::relay_directory::quality_nodes(),
+            )
+        },
+        probe,
+    )
+    .await;
+}
+
+async fn attach_with<F: std::future::Future<Output = Option<Quality>>>(
+    fields: &mut SpecialFields,
+    enabled: bool,
+    via_proxy: impl FnOnce() -> bool,
+    directory: impl FnOnce() -> (usize, Vec<String>),
+    measure: impl Fn(SocketAddrV4) -> F,
+) {
     fields.mut_unknown_fields().remove(FIELD);
-    if option_env!("POOLAI_CUSTOMER_BUILD") != Some("1") || Config::is_proxy() || use_ws() {
+    if !enabled || via_proxy() {
         return;
     }
-    let nodes = crate::relay_directory::nodes();
-    let addresses = crate::relay_directory::quality_nodes();
-    if addresses.is_empty() || addresses.len() != nodes.len() {
+    let (count, addresses) = directory();
+    if addresses.is_empty() || addresses.len() != count {
         return;
     }
     static LIMIT: hbb_common::tokio::sync::Semaphore =
@@ -175,7 +196,7 @@ pub(crate) async fn attach(fields: &mut SpecialFields) {
     let probes = addresses
         .iter()
         .filter_map(|h| h.parse::<SocketAddrV4>().ok())
-        .map(probe);
+        .map(measure);
     if let Ok(results) = hbb_common::tokio::time::timeout(
         Duration::from_millis(400),
         hbb_common::futures::future::join_all(probes),
@@ -266,6 +287,55 @@ mod tests {
         attach(&mut fields).await;
         assert!(Hints::read(&fields).0.is_empty());
     }
+    #[hbb_common::tokio::test]
+    async fn route_quality_retry_replaces_wire_field_then_clears_it() {
+        use hbb_common::{protobuf::Message, rendezvous_proto::PunchHoleRequest};
+        let mut request = PunchHoleRequest::default();
+        let a = Quality::summarize([192, 0, 2, 1], [Some(10); N], 20).unwrap();
+        let b = Quality::summarize(a.ip, [Some(65); N], 95).unwrap();
+        for sample in [Some(a), Some(b), None] {
+            attach_with(
+                &mut request.special_fields,
+                true,
+                || false,
+                || (1, vec!["192.0.2.1:21117".into()]),
+                |_| std::future::ready(sample),
+            )
+            .await;
+            let wire =
+                PunchHoleRequest::parse_from_bytes(&request.write_to_bytes().unwrap()).unwrap();
+            // A last-value lookup alone would hide accumulated copies on the wire.
+            let count = wire
+                .special_fields
+                .unknown_fields()
+                .iter()
+                .filter(|(id, _)| *id == 51021)
+                .count();
+            assert_eq!(count, usize::from(sample.is_some()));
+            assert_eq!(Hints::read(&wire.special_fields).0, sample.as_slice());
+        }
+    }
+
+    #[hbb_common::tokio::test]
+    async fn route_quality_proxy_or_expired_skips_probes_and_clears_hints() {
+        for proxy in [true, false] {
+            let mut fields = SpecialFields::default();
+            Hints(vec![Quality::summarize([1; 4], [Some(20); N], 5).unwrap()]).encode(&mut fields);
+            attach_with(
+                &mut fields,
+                true,
+                || proxy,
+                || {
+                    assert!(!proxy, "proxy transport must skip the directory");
+                    (1, vec![]) // Expired capabilities are returned as an empty list.
+                },
+                |_| async { panic!("unexpected probe") },
+            )
+            .await;
+            assert!(fields.unknown_fields().get(FIELD).is_none());
+        }
+    }
+
     #[hbb_common::tokio::test]
     async fn route_quality_echo() {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();

@@ -1396,26 +1396,24 @@ impl RendezvousMediator {
         let key = crate::get_key(true).await;
         let nodes: Vec<_> = directory.iter().map(|(addr, name)| (addr.as_str(), name.as_str())).collect();
         let eligible = crate::relay_directory::quality_nodes();
-        let compare_paths = hints.comparable(&nodes, &eligible);
-        let (key, hints) = (&key, &hints);
-        select_relay(&nodes, compare_paths, |host| async move {
-            relay_sample(host, key).await.map(|delay| {
-                if compare_paths { hints.cost(host, delay) } else { delay }
-            })
-        })
-            .await.map(str::to_owned).unwrap_or_else(|| self.get_relay_server(provided))
+        select_measured_relay(
+            &nodes,
+            &eligible,
+            &hints,
+            |host| relay_sample(host, &key),
+            || self.get_relay_server(provided),
+        )
+        .await
     }
 
     fn get_relay_server(&self, provided_by_rendezvous_server: String) -> String {
         let mut relay_server = Config::get_option("relay-server");
         if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
-            let nodes = crate::relay_directory::nodes();
-            if !nodes.iter().any(|(addr, _)| *addr == relay_server) {
-                if nodes.iter().any(|(addr, _)| *addr == provided_by_rendezvous_server) {
-                    return provided_by_rendezvous_server;
-                }
-                relay_server = nodes.first().map(|node| node.0.clone()).unwrap_or_default();
-            }
+            relay_server = directory_relay(
+                &crate::relay_directory::nodes(),
+                relay_server,
+                &provided_by_rendezvous_server,
+            );
         }
         if relay_server.is_empty() {
             relay_server = provided_by_rendezvous_server;
@@ -1439,6 +1437,40 @@ impl RendezvousMediator {
         }
         Ok(())
     }
+}
+
+fn directory_relay(nodes: &[(String, String)], fixed: String, provided: &str) -> String {
+    if nodes.iter().any(|(addr, _)| *addr == fixed) {
+        return fixed;
+    }
+    if nodes.iter().any(|(addr, _)| addr == provided) {
+        return provided.to_owned();
+    }
+    nodes.first().map(|node| node.0.clone()).unwrap_or_default()
+}
+
+async fn select_measured_relay<'a, F: std::future::Future<Output = Option<Duration>>>(
+    nodes: &[(&'a str, &str)],
+    eligible: &[String],
+    hints: &crate::route_quality::Hints,
+    measure: impl Fn(&'a str) -> F,
+    fallback: impl FnOnce() -> String,
+) -> String {
+    let compare_paths = hints.comparable(nodes, eligible);
+    select_relay(nodes, compare_paths, |host| {
+        let sample = measure(host);
+        async move {
+            let delay = sample.await?;
+            Some(if compare_paths {
+                hints.cost(host, delay)
+            } else {
+                delay
+            })
+        }
+    })
+    .await
+    .map(str::to_owned)
+    .unwrap_or_else(fallback)
 }
 
 // A TCP handshake can terminate at a local proxy. Measure a paired hbbr payload instead.
@@ -2050,6 +2082,77 @@ mod tests {
         assert!(AnswererSlot::take().is_none());
         drop(held);
         assert!(AnswererSlot::take().is_some());
+    }
+
+    #[tokio::test]
+    async fn relay_winner_changes_only_with_complete_two_sided_quality() {
+        let nodes = [("192.0.2.1:21117", "a"), ("192.0.2.2:21117", "b")];
+        let eligible = nodes.map(|(host, _)| host.to_owned());
+        // A wins the pair (5 vs 20 ms) even with a slightly worse remote RTT, until it loses packets.
+        let measure = |host: &str| {
+            let ms = if host == nodes[0].0 { 5 } else { 20 };
+            std::future::ready(Some(Duration::from_millis(ms)))
+        };
+        for (capabilities, samples, received, expected) in [
+            (2, 2, 8, 0),
+            (2, 2, 6, 1),
+            (1, 2, 6, 0),
+            (2, 1, 6, 0),
+            (0, 2, 6, 0),
+            (2, 0, 6, 0),
+        ] {
+            let mut punch = super::PunchHole::default();
+            let wire = [
+                1, // version
+                192, 0, 2, 1, 0, 15, 0, 0, received, 20,
+                192, 0, 2, 2, 0, 10, 0, 0, 8, 20,
+            ];
+            if samples > 0 {
+                punch
+                    .special_fields
+                    .mut_unknown_fields()
+                    .add_length_delimited(51021, wire[..1 + samples * 10].to_vec());
+            }
+            let hints = crate::route_quality::Hints::read(&punch.special_fields);
+            let winner = super::select_measured_relay(
+                &nodes,
+                &eligible[..capabilities],
+                &hints,
+                measure,
+                || panic!("unexpected fallback"),
+            )
+            .await;
+            assert_eq!(
+                winner, nodes[expected].0,
+                "capabilities={capabilities}, samples={samples}, received={received}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_failed_pairs_respect_directory_and_manual_priority() {
+        let a = "192.0.2.1:21117";
+        let b = "192.0.2.2:21117";
+        let outside = "192.0.2.3:21117";
+        let nodes = [(a, "a"), (b, "b")];
+        let directory = nodes.map(|(host, label)| (host.to_owned(), label.to_owned()));
+        for (fixed, provided, expected) in [
+            ("", b, b),
+            ("", outside, a),
+            ("", "", a),
+            (outside, b, b),
+            (b, a, b),
+        ] {
+            let winner = super::select_measured_relay(
+                &nodes,
+                &[],
+                &Default::default(),
+                |_| std::future::ready(None),
+                || super::directory_relay(&directory, fixed.into(), provided),
+            )
+            .await;
+            assert_eq!(winner, expected, "fixed={fixed}, provided={provided}");
+        }
     }
 
     #[test]

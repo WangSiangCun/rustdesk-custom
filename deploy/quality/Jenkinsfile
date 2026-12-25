@@ -13,7 +13,7 @@ printf '%s\n' "$sha" > revision.txt
 }
 
 def rolloutStep(String target, String action) {
-    withCredentials([file(credentialsId: 'poolaidesk-quality-approved-plan', variable: 'DESK_PLAN')]) {
+    withCredentials([file(credentialsId: env.PLAN_ID, variable: 'DESK_PLAN')]) {
         withEnv(["DESK_TARGET=${target}", "DESK_ACTION=${action}"]) {
             sh '''#!/bin/bash
 set -euo pipefail
@@ -29,8 +29,16 @@ def onTarget(String target, String action) {
         node("poolaidesk-${target}") {
             deleteDir()
             unstash 'quality-release'
-            sh 'cd deploy/quality/out && sha256sum -c SHA256SUMS'
-            rolloutStep(target, action)
+            if (action == 'recover') {
+                withCredentials([file(credentialsId: 'poolaidesk-quality-recovery-approval', variable: 'RECOVERY_APPROVAL')]) {
+                    rolloutStep(target, action)
+                }
+            } else {
+                if (action != 'rollback') {
+                    sh 'cd deploy/quality/out && sha256sum -c SHA256SUMS'
+                }
+                rolloutStep(target, action)
+            }
         }
     }
 }
@@ -38,6 +46,10 @@ def onTarget(String target, String action) {
 pipeline {
     agent { label 'sub-ci-release' }
     options { disableConcurrentBuilds(); skipDefaultCheckout(true); timestamps() }
+    parameters {
+        string(name: 'RECOVER_BUILD', defaultValue: '', description: '只恢复：原构建编号（平时留空）')
+        choice(name: 'RECOVER_TARGET', choices: ['none', 'signal', 'quality-3', 'quality-2', 'quality-1'], description: '只恢复：指定一个原节点')
+    }
     stages {
         stage('Manual release and immutable source') {
             options { timeout(time: 5, unit: 'MINUTES') }
@@ -47,25 +59,53 @@ pipeline {
                     if (causes.size() != 1 || causes[0]._class != 'hudson.model.Cause$UserIdCause') {
                         error('Manual production job only')
                     }
+                    boolean recovery = params.RECOVER_TARGET != 'none'
+                    if (recovery != (params.RECOVER_BUILD != '') ||
+                        (recovery && (!(params.RECOVER_BUILD ==~ /[1-9][0-9]{0,11}/) ||
+                        !['signal', 'quality-1', 'quality-2', 'quality-3'].contains(params.RECOVER_TARGET)))) {
+                        error('Must supply both approved recovery inputs or neither')
+                    }
+                    env.PLAN_ID = recovery ? 'poolaidesk-quality-recovery-plan' : 'poolaidesk-quality-approved-plan'
                     deleteDir()
                     checkout scm
                     pinnedSource()
-                    withCredentials([file(credentialsId: 'poolaidesk-quality-approved-plan', variable: 'DESK_PLAN')]) {
+                    withCredentials([file(credentialsId: env.PLAN_ID, variable: 'DESK_PLAN')]) {
                         env.PLAN_SHA = sh(script: '''set +x
 sha256sum < "$DESK_PLAN" | cut -d' ' -f1''', returnStdout: true).trim()
                     }
                 }
             }
         }
+        stage('Recover one approved prior build') {
+            when { expression { params.RECOVER_TARGET != 'none' } }
+            options { timeout(time: 8, unit: 'MINUTES') }
+            steps {
+                script {
+                    stash name: 'quality-release', includes: 'revision.txt,deploy/quality/**'
+                    pinnedSource()
+                    withCredentials([file(credentialsId: 'poolaidesk-quality-recovery-approval', variable: 'RECOVERY_APPROVAL')]) {
+                        def proof = sh(script: 'python3 -B deploy/quality/rollout.py recovery-source "$RECOVER_TARGET"', returnStdout: true).trim().split(' ')
+                        env.RECOVERY_REVISION = proof[0]
+                        env.RECOVERY_SHA = proof[1]
+                    }
+                    onTarget(params.RECOVER_TARGET, 'recover')
+                    rolloutStep(params.RECOVER_TARGET, 'restored-external')
+                    echo 'Recovery only; no candidate deployment'
+                }
+            }
+        }
         stage('Build and test isolated services') {
+            when { expression { params.RECOVER_TARGET == 'none' } }
             options { timeout(time: 60, unit: 'MINUTES') }
             steps {
                 sh 'bash deploy/quality/build.sh'
-                archiveArtifacts artifacts: 'source.txt,revision.txt,deploy/quality/out/*', fingerprint: true
+                writeFile file: 'approved-plan.sha256', text: env.PLAN_SHA
+                archiveArtifacts artifacts: 'source.txt,revision.txt,approved-plan.sha256,deploy/quality/out/*', fingerprint: true
                 stash name: 'quality-release', includes: 'revision.txt,deploy/quality/**'
             }
         }
         stage('Preflight, activate, verify or restore') {
+            when { expression { params.RECOVER_TARGET == 'none' } }
             steps {
                 script {
                     def targets = ['quality-1', 'quality-2', 'quality-3', 'signal']
@@ -86,7 +126,10 @@ sha256sum < "$DESK_PLAN" | cut -d' ' -f1''', returnStdout: true).trim()
                     } catch (failure) {
                         def unresolved = []
                         for (String name : touched) {
-                            try { onTarget(name, 'rollback') }
+                            try {
+                                onTarget(name, 'rollback')
+                                timeout(time: 1, unit: 'MINUTES') { rolloutStep(name, 'restored-external') }
+                            }
                             catch (restoreFailure) { unresolved.add(name) }
                         }
                         if (unresolved) { error("Rollback not verified: ${unresolved}") }

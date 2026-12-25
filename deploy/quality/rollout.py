@@ -12,6 +12,8 @@ import tempfile
 import time
 
 from check_quality import check
+from container_signal import ContainerSignal, validate_plan
+from signal_broker import SignalBroker, strict_json
 
 
 TARGETS = ('quality-1', 'quality-2', 'quality-3', 'signal')
@@ -27,16 +29,28 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def inventory(path, revision):
-    plan = json.loads(path.read_text())
+def inventory(path, revision, plan_sha=None):
+    raw = path.read_bytes()
+    if plan_sha is not None:
+        require(hashlib.sha256(raw).hexdigest() == plan_sha, 'plan mismatch')
+    plan = strict_json(raw)
+    require(type(plan) is dict and set(plan) == {'revision', 'nodes'}, 'invalid plan fields')
     require(re.fullmatch('[0-9a-f]{40}', revision) and plan['revision'] == revision,
             'unapproved revision')
     nodes = plan['nodes']
     require(set(nodes) == set(TARGETS), 'expected three responders and one signal server')
     addresses = set()
     for name, entry in nodes.items():
+        require(type(entry) is dict and type(entry.get('address')) is str, 'invalid endpoint')
         ip = ipaddress.IPv4Address(entry['address'])
         require(ip.is_global and not ip.is_multicast, 'invalid public endpoint')
+        if name == 'signal' and entry.get('mode') == 'docker':
+            require(set(entry) == {'address', 'mode', 'docker'}, 'mixed signal plan')
+            validate_plan(entry['docker'], revision)
+            continue
+        keys = {'address', 'previous', 'unit_sha256'} if name == 'signal' else {
+            'address', 'interface', 'mbps', 'previous'}
+        require(set(entry) == keys, 'unexpected native fields or mode')
         previous = entry['previous']
         if name == 'signal' or previous is not None:
             require(re.fullmatch('[0-9a-f]{64}', previous or ''), 'missing baseline digest')
@@ -91,8 +105,41 @@ def replace(path, data, mode):
         tmp.unlink(missing_ok=True)
 
 
+def recovery_digest(approval, job, current_build, original, target, revision, plan_sha):
+    require(re.fullmatch('[1-9][0-9]{0,11}', original) and int(original) < int(current_build),
+            'invalid original build')
+    expected = approval.get('payload_sha256', '')
+    require(re.fullmatch('[0-9a-f]{64}', expected) and approval == {
+        'job': job, 'build': original, 'target': target, 'revision': revision,
+        'plan_sha256': plan_sha, 'payload_sha256': expected, 'action': 'recover',
+    }, 'unapproved recovery')
+    return expected
+
+
+def external(action, target, entry):
+    if action == 'restored-external' and target != 'signal' and entry['previous'] is None:
+        # Silence over UDP is not evidence of absence. The node has already
+        # attested inactive/disabled and no payload; never call this public health.
+        print(target, 'first install reverted; local absence only')
+        return
+    ready(target == 'signal', entry['address'])
+
+
+def artifact_digest(package, name):
+    rows = [line.split() for line in (package / 'SHA256SUMS').read_text().splitlines()]
+    require(all(len(row) == 2 and re.fullmatch('[0-9a-f]{64}', row[0]) for row in rows),
+            'invalid artifact manifest')
+    sums = {filename: checksum for checksum, filename in rows}
+    require(len(sums) == len(rows) and sums.get(name) == digest(package / name), 'package mismatch')
+    return sums[name]
+
+
 class Deployment:
-    def __init__(self, target, entry, revision, root=Path('/opt'), package=HERE / 'out'):
+    def __init__(self, target, entry, revision, root=Path('/opt'), package=HERE / 'out',
+                 *, plan_sha=None, recovery=None):
+        self.target = target
+        self.plan_sha = plan_sha
+        self.recovery = recovery is not None
         self.signal = target == 'signal'
         self.entry = entry
         self.unit = 'rustdesk-hbbs.service' if self.signal else 'poolaidesk-quality.service'
@@ -101,10 +148,11 @@ class Deployment:
         self.live = base / 'current' / self.name
         self.backup = base / 'rollback' / revision
         self.source = package / self.name
-        sums = {name: sha for sha, name in (row.split() for row in
-                (package / 'SHA256SUMS').read_text().splitlines())}
-        self.expected = sums[self.name]
-        require(digest(self.source) == self.expected, 'package mismatch')
+        self.owner = self.backup.parent / 'latest-slot'
+        if self.recovery:
+            self.expected = recovery  # original approved artifact, not a rebuild
+        else:
+            self.expected = artifact_digest(package, self.name)
         self.previous = entry['previous']
         self.mode = 0o755 if self.signal else 0o644
 
@@ -133,10 +181,10 @@ class Deployment:
                     raise
                 time.sleep(0.5)
 
-    def preflight(self):
+    def verify_environment(self):
         require(not self.live.is_symlink() and self.live.parent.resolve() == self.live.parent
                 and self.live.parent.is_dir(), 'unmanaged installation path')
-        require(not self.backup.exists() and self.backup.parent.is_dir() and
+        require(not self.backup.is_symlink() and self.backup.parent.is_dir() and
                 self.backup.parent.resolve() == self.backup.parent, 'rollback slot not ready')
         unit = Path(self.system('show', '--value', '-p', 'FragmentPath'))
         expected = self.entry['unit_sha256'] if self.signal else digest(HERE / self.unit)
@@ -153,6 +201,11 @@ class Deployment:
             require(text == ['INTERFACE=' + self.entry['interface'], 'MBPS=' + str(self.entry['mbps'])]
                     and self.entry['interface'] in dict(socket.if_nameindex()).values(),
                     'node calibration mismatch')
+
+    def preflight(self):
+        require(not self.recovery, 'recovery cannot deploy')
+        self.verify_environment()
+        require(not self.backup.exists(), 'rollback slot already exists')
         if self.previous is None:
             require(not self.live.exists() and self.state() == ('inactive', 'disabled'),
                     'first install requires inactive empty responder')
@@ -169,7 +222,8 @@ class Deployment:
             require(digest(saved) == self.previous, 'backup mismatch')
         payload = self.source.read_bytes()
         require(hashlib.sha256(payload).hexdigest() == self.expected, 'artifact changed')
-        replace(self.backup / 'target', self.expected.encode(), 0o600)
+        replace(self.backup / 'target', self.receipt(), 0o600)
+        replace(self.owner, self.backup.name.encode(), 0o600)
         replace(self.live, payload, self.mode)
         try:
             if self.previous is None:
@@ -180,21 +234,41 @@ class Deployment:
             self.rollback()
             raise
 
+    def receipt(self):
+        return json.dumps(dict(target=self.target, slot=self.backup.name, plan=self.plan_sha,
+                               previous=self.previous, expected=self.expected), sort_keys=True).encode()
+
     def rollback(self):
+        self.verify_environment()
         journal = self.backup / 'target'
+        require(not journal.is_symlink(), 'invalid journal path')
         if not journal.exists():
+            require(not self.recovery, 'missing recovery journal')
             self.preflight()
             return
-        require(journal.read_text() == self.expected and not self.live.is_symlink(),
-                'unrelated rollback slot')
+        require(journal.read_bytes() == self.receipt() and not self.owner.is_symlink() and
+                self.owner.read_text() == self.backup.name, 'unrelated rollback slot')
         current = digest(self.live) if self.live.exists() else None
         require(current in (self.expected, self.previous), 'refusing to overwrite drift')
-        if current == self.previous and self.expected != self.previous:
-            if self.previous is not None:
+        phase = self.backup / 'restore-state'
+        require(not phase.is_symlink(), 'invalid recovery state')
+        state = phase.read_text() if phase.exists() else 'pending'
+        require(state in ('pending', 'restoring', 'restored'), 'unknown recovery state')
+        if state == 'restored':
+            require(current == self.previous, 'post-recovery drift')
+            if self.previous is None:
+                require(self.state() == ('inactive', 'disabled'), 'responder state changed')
+            else:
                 self.healthy(self.previous)
-                return
-            if self.state() == ('inactive', 'disabled'):
-                return
+            return
+        if self.previous is not None:
+            saved = self.backup / self.name
+            require(not saved.is_symlink(), 'invalid backup path')
+            payload = saved.read_bytes()
+            require(hashlib.sha256(payload).hexdigest() == self.previous, 'backup corrupted')
+        # Record intent before replacing the file. The old bytes alone do not
+        # tell us which build the process is still running after an interruption.
+        replace(phase, b'restoring', 0o600)
         if self.previous is None:
             self.system('stop')
             self.system('disable')
@@ -202,29 +276,98 @@ class Deployment:
             require(self.state() == ('inactive', 'disabled') and not self.live.exists(),
                     'initial state not restored')
         else:
-            saved = self.backup / self.name
-            require(digest(saved) == self.previous, 'backup corrupted')
-            replace(self.live, saved.read_bytes(), self.mode)
+            if current != self.previous:
+                replace(self.live, payload, self.mode)
             self.system('restart')
             self.healthy(self.previous)
+        replace(phase, b'restored', 0o600)
+
+
+def recovery_source(executor, target):
+    # The recovery tool runs from current pinned main; the slot is identified
+    # by its own immutable tag, never by executing code from the old revision.
+    raw = Path(os.environ['RECOVERY_APPROVAL']).read_bytes()
+    approval = strict_json(raw)
+    original = approval['revision']
+    tag = approval['original_tag']
+    require(approval['executor_revision'] == executor and
+            approval['executor_build'] == os.environ['BUILD_NUMBER'] and
+            approval['target'] == target and approval['plan_sha256'] == os.environ['PLAN_SHA'] and
+            re.fullmatch('[0-9a-f]{40}', original) and
+            re.fullmatch(r'poolai-v[0-9]+\.[0-9]+\.[0-9]+', tag), 'unapproved recovery source')
+    ref = 'refs/tags/' + tag
+    remote = subprocess.check_output(['git', 'ls-remote', '--refs', 'origin', ref],
+                                     text=True, timeout=30).split()
+    require(remote == [original, ref], 'original tag drift')
+    subprocess.run(['git', 'merge-base', '--is-ancestor', original, executor], check=True, timeout=15)
+    return original, hashlib.sha256(raw).hexdigest()
+
+
+def execute(action, target, revision, package=HERE / 'out'):
+    plan_sha = os.environ['PLAN_SHA']
+    executor = revision
+    if action == 'recover' or (action == 'restored-external' and os.environ.get('RECOVER_BUILD')):
+        revision = os.environ['RECOVERY_REVISION']
+    node = inventory(Path(os.environ['DESK_PLAN']), revision, plan_sha)[target]
+    if action in ('external', 'restored-external'):
+        external(action, target, node)
+        return
+    require(os.environ['NODE_NAME'] == 'poolaidesk-' + target, 'wrong agent')
+    current = os.environ['BUILD_NUMBER']
+    require(re.fullmatch('[1-9][0-9]{0,11}', current), 'invalid build')
+    build = current
+    recovery = window = approval_sha = None
+    if action == 'recover':
+        build = os.environ['RECOVER_BUILD']
+        raw = Path(os.environ['RECOVERY_APPROVAL']).read_bytes()
+        approval_sha = hashlib.sha256(raw).hexdigest()
+        require(approval_sha == os.environ['RECOVERY_SHA'], 'recovery approval changed')
+        approval = strict_json(raw)
+        require(approval.pop('executor_revision') == executor and
+                approval.pop('executor_build') == current and approval.pop('original_tag'),
+                'different recovery executor')
+        if node.get('mode') == 'docker':
+            start, end = approval.pop('restore_start'), approval.pop('restore_end')
+            require(type(start) is int and type(end) is int and 0 < start < end <= start + 3600,
+                    'invalid recovery window')
+            window = (start, end)
+        recovery = recovery_digest(approval, os.environ['JOB_NAME'], current, build,
+                                   target, revision, plan_sha)
+    if node.get('mode') == 'docker':
+        # No native lock, sudo or unit lookup: the broker owns the exclusive lease.
+        expected = node['docker']['hbbs_sha256'] if action == 'rollback' else (
+            recovery or artifact_digest(package, 'hbbs'))
+        broker = SignalBroker(os.environ['JOB_NAME'], current, action, approval_sha)
+        deployment = ContainerSignal(node['docker'], revision, build, expected, broker,
+                                     plan_sha256=plan_sha, recovery_window=window)
+        if recovery:
+            deployment.rollback(require_receipt=True)
+        else:
+            getattr(deployment, action)()
+        return
+
+    import fcntl
+    deployment = Deployment(target, node, revision + '-' + build, package=package,
+                            plan_sha=plan_sha, recovery=recovery)
+    lock_path = deployment.backup.parent / '.lock'
+    require(lock_path.resolve() == lock_path, 'invalid lock path')
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if recovery:
+            deployment.rollback()
+        else:
+            getattr(deployment, action)()
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['preflight', 'apply', 'rollback', 'external'])
+    parser.add_argument('action', choices=['preflight', 'apply', 'rollback', 'recover',
+                                           'external', 'restored-external', 'recovery-source'])
     parser.add_argument('target', choices=TARGETS)
     args = parser.parse_args()
     revision = Path('revision.txt').read_text().strip()
-    node = inventory(Path(os.environ['DESK_PLAN']), revision)[args.target]
-    if args.action == 'external':
-        ready(args.target == 'signal', node['address'])
-    else:
-        import fcntl
-        require(os.environ['NODE_NAME'] == 'poolaidesk-' + args.target, 'wrong agent')
-        build = os.environ['BUILD_NUMBER']
-        require(re.fullmatch('[1-9][0-9]*', build), 'invalid build')
-        deployment = Deployment(args.target, node, revision + '-' + build)
-        with (deployment.backup.parent / '.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            getattr(deployment, args.action)()
+    if args.action == 'recovery-source':
+        print(*recovery_source(revision, args.target))
+        raise SystemExit(0)
+    execute(args.action, args.target, revision)
     print(args.target, args.action, revision, 'OK')
