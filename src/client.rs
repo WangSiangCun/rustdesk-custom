@@ -979,7 +979,7 @@ impl Client {
         } else {
             transports.join("+")
         };
-        let mut punch = PunchHoleRequest {
+        let punch = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
@@ -996,7 +996,6 @@ impl Client {
             webrtc_sdp_offer,
             ..Default::default()
         };
-        crate::route_quality::attach(&mut punch.special_fields).await;
         msg_out.set_punch_hole_request(punch);
         let webrtc_session_key = webrtc_offerer
             .as_ref()
@@ -1006,6 +1005,7 @@ impl Client {
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
         'punch_attempts: for i in 1..=3 {
+            crate::route_quality::attach(&mut msg_out.mut_punch_hole_request().special_fields).await;
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,

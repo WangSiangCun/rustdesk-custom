@@ -1,24 +1,98 @@
+def pinnedSource() {
+    sh '''#!/bin/bash
+set -euo pipefail
+git fetch --tags origin refs/heads/main
+python3 -B .github/scripts/poolai_candidate.py verify > source.txt
+read -r tag sha code < source.txt
+test "$sha" = "$(git rev-parse HEAD)"
+test "$sha" = "$(git rev-parse FETCH_HEAD)"
+test "$sha" = "$(git rev-parse "refs/tags/$tag^{commit}")"
+if test -f revision.txt; then test "$sha" = "$(cat revision.txt)"; fi
+printf '%s\n' "$sha" > revision.txt
+'''
+}
+
+def rolloutStep(String target, String action) {
+    withCredentials([file(credentialsId: 'poolaidesk-quality-approved-plan', variable: 'DESK_PLAN')]) {
+        withEnv(["DESK_TARGET=${target}", "DESK_ACTION=${action}"]) {
+            sh '''#!/bin/bash
+set -euo pipefail
+test "$(sha256sum < "$DESK_PLAN" | cut -d' ' -f1)" = "$PLAN_SHA"
+python3 -B deploy/quality/rollout.py "$DESK_ACTION" "$DESK_TARGET"
+'''
+        }
+    }
+}
+
+def onTarget(String target, String action) {
+    timeout(time: 4, unit: 'MINUTES') {
+        node("poolaidesk-${target}") {
+            deleteDir()
+            unstash 'quality-release'
+            sh 'cd deploy/quality/out && sha256sum -c SHA256SUMS'
+            rolloutStep(target, action)
+        }
+    }
+}
+
 pipeline {
     agent { label 'sub-ci-release' }
-    options { disableConcurrentBuilds(); skipDefaultCheckout(true); timeout(time: 60, unit: 'MINUTES') }
+    options { disableConcurrentBuilds(); skipDefaultCheckout(true); timestamps() }
     stages {
-        stage('核对生产源') {
+        stage('Manual release and immutable source') {
+            options { timeout(time: 5, unit: 'MINUTES') }
             steps {
-                deleteDir()
-                checkout scm
-                sh """#!/bin/bash
-set -euo pipefail
-git fetch origin refs/heads/main refs/tags/poolai-v1.5.24:refs/tags/poolai-v1.5.24
-test "\$(git rev-parse HEAD)" = "\$(git rev-parse FETCH_HEAD)"
-test "\$(git rev-parse HEAD)" = "\$(git rev-parse 'refs/tags/poolai-v1.5.24^{commit}')"
-git rev-parse HEAD > revision.txt
-"""
+                script {
+                    def causes = currentBuild.getBuildCauses()
+                    if (causes.size() != 1 || causes[0]._class != 'hudson.model.Cause$UserIdCause') {
+                        error('Manual production job only')
+                    }
+                    deleteDir()
+                    checkout scm
+                    pinnedSource()
+                    withCredentials([file(credentialsId: 'poolaidesk-quality-approved-plan', variable: 'DESK_PLAN')]) {
+                        env.PLAN_SHA = sh(script: '''set +x
+sha256sum < "$DESK_PLAN" | cut -d' ' -f1''', returnStdout: true).trim()
+                    }
+                }
             }
         }
-        stage('验证探测服务与信令转发并生成独立制品') {
+        stage('Build and test isolated services') {
+            options { timeout(time: 60, unit: 'MINUTES') }
             steps {
                 sh 'bash deploy/quality/build.sh'
-                archiveArtifacts artifacts: 'revision.txt,deploy/quality/out/*', fingerprint: true
+                archiveArtifacts artifacts: 'source.txt,revision.txt,deploy/quality/out/*', fingerprint: true
+                stash name: 'quality-release', includes: 'revision.txt,deploy/quality/**'
+            }
+        }
+        stage('Preflight, activate, verify or restore') {
+            steps {
+                script {
+                    def targets = ['quality-1', 'quality-2', 'quality-3', 'signal']
+                    def touched = []
+                    for (String name : targets) { onTarget(name, 'preflight') }
+                    try {
+                        for (String name : targets) {
+                            timeout(time: 2, unit: 'MINUTES') { pinnedSource() }
+                            touched.add(0, name)
+                            onTarget(name, 'apply')
+                            timeout(time: 1, unit: 'MINUTES') { rolloutStep(name, 'external') }
+                        }
+                        timeout(time: 2, unit: 'MINUTES') { pinnedSource() }
+                        timeout(time: 2, unit: 'MINUTES') {
+                            for (String name : targets) { rolloutStep(name, 'external') }
+                        }
+                        echo 'Service health only; no directory activation or client publication'
+                    } catch (failure) {
+                        def unresolved = []
+                        for (String name : touched) {
+                            try { onTarget(name, 'rollback') }
+                            catch (restoreFailure) { unresolved.add(name) }
+                        }
+                        if (unresolved) { error("Rollback not verified: ${unresolved}") }
+                        throw failure
+                    }
+                }
             }
         }
     }

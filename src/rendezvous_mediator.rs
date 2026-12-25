@@ -1396,9 +1396,12 @@ impl RendezvousMediator {
         let key = crate::get_key(true).await;
         let nodes: Vec<_> = directory.iter().map(|(addr, name)| (addr.as_str(), name.as_str())).collect();
         let eligible = crate::relay_directory::quality_nodes();
-        let (key, hints, eligible) = (&key, &hints, &eligible);
-        select_relay(&nodes, hints.has_data(eligible), |host| async move {
-            relay_sample(host, key).await.map(|delay| hints.cost(host, delay, eligible))
+        let compare_paths = hints.comparable(&nodes, &eligible);
+        let (key, hints) = (&key, &hints);
+        select_relay(&nodes, compare_paths, |host| async move {
+            relay_sample(host, key).await.map(|delay| {
+                if compare_paths { hints.cost(host, delay) } else { delay }
+            })
         })
             .await.map(str::to_owned).unwrap_or_else(|| self.get_relay_server(provided))
     }
@@ -1408,6 +1411,9 @@ impl RendezvousMediator {
         if option_env!("POOLAI_CUSTOMER_BUILD") == Some("1") {
             let nodes = crate::relay_directory::nodes();
             if !nodes.iter().any(|(addr, _)| *addr == relay_server) {
+                if nodes.iter().any(|(addr, _)| *addr == provided_by_rendezvous_server) {
+                    return provided_by_rendezvous_server;
+                }
                 relay_server = nodes.first().map(|node| node.0.clone()).unwrap_or_default();
             }
         }
@@ -1502,7 +1508,7 @@ async fn select_relay<'a, F: std::future::Future<Output = Option<Duration>>>(
             }
         }
     }
-    best.map(|(_, _, host)| host).or_else(|| nodes.first().map(|node| node.0))
+    best.map(|(_, _, host)| host)
 }
 
 #[tokio::test]
@@ -1528,13 +1534,14 @@ async fn verify_live_poolai_routes() {
 async fn relay_selection_rechecks_each_connection() {
     let nodes = [("jp", "东京"), ("cn", "上海"), ("new", "新增")];
     for (times, expected) in [([Some(30), Some(10), None], "cn"), ([Some(20), Some(50), None], "jp"),
-        ([None, None, Some(10)], "new"), ([None, None, None], "jp")] {
+        ([None, None, Some(10)], "new")] {
         let actual = select_relay(&nodes, false, |host| async move {
             times[match host { "jp" => 0, "cn" => 1, _ => 2 }].map(Duration::from_millis)
         }).await;
         assert_eq!(actual, Some(expected));
     }
-    assert_eq!(select_relay(&nodes[1..2], false, |_| async { None }).await, Some("cn"));
+    assert_eq!(select_relay(&nodes, true, |_| async { None }).await, None);
+    assert_eq!(select_relay(&nodes[1..2], false, |_| async { None }).await, None);
     assert_eq!(select_relay(&[], false, |_| async { None }).await, None);
     // A healthy alternative wins even if the first endpoint never replies.
     let stalled = select_relay(&nodes[..2], false, |host| async move {

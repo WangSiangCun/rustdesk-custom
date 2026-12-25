@@ -97,29 +97,22 @@ impl Hints {
         }
         Self(rows)
     }
-    pub(crate) fn has_data(&self, eligible: &[String]) -> bool {
-        eligible
+    fn penalty(&self, host: &str) -> Option<Duration> {
+        let ip = host.parse::<SocketAddrV4>().ok()?.ip().octets();
+        self.0
             .iter()
-            .filter_map(|h| h.parse::<SocketAddrV4>().ok())
-            .any(|addr| self.0.iter().any(|q| q.ip == addr.ip().octets()))
+            .find(|q| q.ip == ip)
+            .map(|q| Duration::from_millis(q.penalty()))
     }
-    pub(crate) fn cost(&self, host: &str, delay: Duration, eligible: &[String]) -> Duration {
-        if !self.has_data(eligible) {
-            return delay;
-        }
-        let Ok(addr) = host.parse::<SocketAddrV4>() else {
-            return delay;
-        };
-        if !eligible.iter().any(|h| h == host) {
-            return delay + Duration::from_millis(200);
-        }
-        let cost = self
-            .0
-            .iter()
-            .find(|q| q.ip == addr.ip().octets())
-            .map(|q| q.penalty())
-            .unwrap_or(500);
-        delay + Duration::from_millis(cost)
+    // Never compare a two-sided estimate to a one-sided measurement.
+    pub(crate) fn comparable(&self, nodes: &[(&str, &str)], eligible: &[String]) -> bool {
+        !nodes.is_empty()
+            && nodes
+                .iter()
+                .all(|(host, _)| eligible.iter().any(|h| h == host) && self.penalty(host).is_some())
+    }
+    pub(crate) fn cost(&self, host: &str, delay: Duration) -> Duration {
+        delay + self.penalty(host).unwrap_or_default()
     }
 }
 async fn probe(addr: SocketAddrV4) -> Option<Quality> {
@@ -165,12 +158,13 @@ async fn probe(addr: SocketAddrV4) -> Option<Quality> {
     Quality::summarize(addr.ip().octets(), samples, load)
 }
 pub(crate) async fn attach(fields: &mut SpecialFields) {
+    fields.mut_unknown_fields().remove(FIELD);
     if option_env!("POOLAI_CUSTOMER_BUILD") != Some("1") || Config::is_proxy() || use_ws() {
         return;
     }
-    let _ = crate::relay_directory::nodes();
+    let nodes = crate::relay_directory::nodes();
     let addresses = crate::relay_directory::quality_nodes();
-    if addresses.is_empty() {
+    if addresses.is_empty() || addresses.len() != nodes.len() {
         return;
     }
     static LIMIT: hbb_common::tokio::sync::Semaphore =
@@ -242,10 +236,13 @@ mod tests {
             let h = Hints::read(&fields);
             let nodes: Vec<String> = vec!["1.1.1.1:21117".into(), "2.2.2.2:21117".into()];
             assert!(
-                h.cost(&nodes[0], Duration::from_millis(15), &nodes)
-                    < h.cost(&nodes[1], Duration::from_millis(5), &nodes)
+                h.cost(&nodes[0], Duration::from_millis(15))
+                    < h.cost(&nodes[1], Duration::from_millis(5))
             );
-            assert_eq!(h.cost(&nodes[0], Duration::ZERO, &[]), Duration::ZERO);
+            let directory = [(nodes[0].as_str(), "a"), (nodes[1].as_str(), "b")];
+            assert!(h.comparable(&directory, &nodes));
+            assert!(!h.comparable(&directory, &nodes[..1]));
+            assert!(!Hints(vec![good]).comparable(&directory, &nodes));
         }
         assert_eq!(Quality::summarize([1; 4], [None; N], 0), None);
         for invalid in [
@@ -260,6 +257,14 @@ mod tests {
             Hints(invalid).encode(&mut fields);
             assert!(Hints::read(&fields).0.is_empty());
         }
+    }
+    #[hbb_common::tokio::test]
+    async fn route_quality_retry_drops_stale_sample() {
+        let mut fields = SpecialFields::default();
+        Hints(vec![Quality::summarize([1; 4], [Some(20); N], 5).unwrap()]).encode(&mut fields);
+        assert_eq!(Hints::read(&fields).0.len(), 1);
+        attach(&mut fields).await;
+        assert!(Hints::read(&fields).0.is_empty());
     }
     #[hbb_common::tokio::test]
     async fn route_quality_echo() {
