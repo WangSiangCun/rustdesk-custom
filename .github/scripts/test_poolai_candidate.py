@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -33,3 +34,22 @@ class CandidateMetadataTest(unittest.TestCase):
                     candidate.validate()
             finally:
                 os.chdir(previous)
+
+    def test_apple_candidates_keep_distinct_platform_pending_groups(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/flutter-build.yml").read_text(encoding="utf8")
+        expected = ("${{ inputs.poolai-candidate && "
+                    "format('poolaidesk-apple-{0}-{1}', github.ref, matrix.job.target) || "
+                    "format('apple-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.job.target) }}")
+        targets = {}
+        for job in ["build-rustdesk-ios", "build-for-macOS"]:
+            with self.subTest(job=job):
+                block = re.search(rf"^  {job}:\n(.*?)(?=^  \S|\Z)", workflow, re.M | re.S).group(1)
+                group = re.search(r"^      group: (.+)$", block, re.M).group(1)
+                self.assertEqual(group, expected)
+                self.assertIn("      cancel-in-progress: false\n", block)
+                matrix = block.split("    steps:\n", 1)[0]
+                targets[job] = set(re.findall(r"^\s+target:\s*([^,\s]+)", matrix, re.M))
+                self.assertTrue(targets[job], "Apple matrix must declare a target")
+        self.assertTrue(targets["build-rustdesk-ios"].isdisjoint(targets["build-for-macOS"]),
+                        "Apple platforms must not share a candidate concurrency target")
