@@ -1,0 +1,288 @@
+//! PoolAIDesk quality v1: optional hints, never an authority for relay addresses.
+use hbb_common::{
+    config::{use_ws, Config},
+    protobuf::{SpecialFields, UnknownValueRef},
+    tokio::{
+        net::UdpSocket,
+        time::{timeout_at, Instant},
+    },
+};
+use std::{net::SocketAddrV4, time::Duration};
+
+// hbbs must explicitly copy this extension from PunchHoleRequest to PunchHole.
+const FIELD: u32 = 51021;
+const N: usize = 8;
+const MAGIC: &[u8; 4] = b"PQ01";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Quality {
+    ip: [u8; 4],
+    rtt: u16,
+    jitter: u16,
+    received: u8,
+    load: u8,
+}
+#[derive(Default)]
+pub(crate) struct Hints(Vec<Quality>);
+impl Quality {
+    fn summarize(ip: [u8; 4], samples: [Option<u16>; N], load: u8) -> Option<Self> {
+        let mut ok: Vec<_> = samples.into_iter().flatten().collect();
+        if ok.is_empty() || load > 100 {
+            return None;
+        }
+        let jitter = ok
+            .windows(2)
+            .map(|p| p[0].abs_diff(p[1]) as u32)
+            .sum::<u32>()
+            / (ok.len() - 1).max(1) as u32;
+        ok.sort_unstable();
+        Some(Self {
+            ip,
+            rtt: ok[ok.len() / 2],
+            jitter: jitter as u16,
+            received: ok.len() as u8,
+            load,
+        })
+    }
+    fn penalty(self) -> u64 {
+        // Equivalent milliseconds. Each missing datagram costs 50 ms; saturating
+        // a relay matters far more than a small difference in idle CPU usage.
+        u64::from(self.rtt)
+            + 2 * u64::from(self.jitter)
+            + 50 * (N as u64 - u64::from(self.received))
+            + 4 * u64::from(self.load.saturating_sub(60))
+    }
+}
+impl Hints {
+    fn encode(&self, fields: &mut SpecialFields) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut data = vec![1];
+        for q in &self.0 {
+            data.extend(q.ip);
+            data.extend(q.rtt.to_be_bytes());
+            data.extend(q.jitter.to_be_bytes());
+            data.extend([q.received, q.load]);
+        }
+        fields
+            .mut_unknown_fields()
+            .add_length_delimited(FIELD, data);
+    }
+    pub(crate) fn read(fields: &SpecialFields) -> Self {
+        let Some(UnknownValueRef::LengthDelimited(data)) = fields.unknown_fields().get(FIELD)
+        else {
+            return Self::default();
+        };
+        if data.first() != Some(&1) || data.len() > 161 || data.len() % 10 != 1 {
+            return Self::default();
+        }
+        let mut rows = Vec::<Quality>::new();
+        for b in data[1..].chunks_exact(10) {
+            let q = Quality {
+                ip: [b[0], b[1], b[2], b[3]],
+                rtt: u16::from_be_bytes([b[4], b[5]]),
+                jitter: u16::from_be_bytes([b[6], b[7]]),
+                received: b[8],
+                load: b[9],
+            };
+            if q.rtt > 400
+                || q.jitter > 400
+                || !(1..=N as u8).contains(&q.received)
+                || q.load > 100
+                || rows.iter().any(|x| x.ip == q.ip)
+            {
+                return Self::default();
+            }
+            rows.push(q);
+        }
+        Self(rows)
+    }
+    pub(crate) fn has_data(&self, eligible: &[String]) -> bool {
+        eligible
+            .iter()
+            .filter_map(|h| h.parse::<SocketAddrV4>().ok())
+            .any(|addr| self.0.iter().any(|q| q.ip == addr.ip().octets()))
+    }
+    pub(crate) fn cost(&self, host: &str, delay: Duration, eligible: &[String]) -> Duration {
+        if !self.has_data(eligible) {
+            return delay;
+        }
+        let Ok(addr) = host.parse::<SocketAddrV4>() else {
+            return delay;
+        };
+        if !eligible.iter().any(|h| h == host) {
+            return delay + Duration::from_millis(200);
+        }
+        let cost = self
+            .0
+            .iter()
+            .find(|q| q.ip == addr.ip().octets())
+            .map(|q| q.penalty())
+            .unwrap_or(500);
+        delay + Duration::from_millis(cost)
+    }
+}
+async fn probe(addr: SocketAddrV4) -> Option<Quality> {
+    let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    socket.connect(addr).await.ok()?;
+    let mut data = [0u8; 22];
+    data[..4].copy_from_slice(MAGIC);
+    data[4..20].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let mut sent = [None; N];
+    let mut samples = [None; N];
+    let mut received = 0;
+    let mut load = 0;
+    let mut buf = [0u8; 23];
+    let start = Instant::now();
+    let end = start + Duration::from_millis(360);
+    for i in 0..N {
+        data[20] = i as u8;
+        sent[i] = Some(Instant::now());
+        socket.send(&data).await.ok()?;
+        let until = if i == N - 1 {
+            end
+        } else {
+            start + Duration::from_millis((i as u64 + 1) * 12)
+        };
+        while received < N && Instant::now() < until {
+            let Ok(Ok(len)) = timeout_at(until, socket.recv(&mut buf)).await else {
+                break;
+            };
+            let j = buf[20] as usize;
+            if len != 22
+                || buf[..20] != data[..20]
+                || j > i
+                || buf[21] > 100
+                || samples[j].is_some()
+            {
+                continue;
+            }
+            samples[j] = Some(sent[j]?.elapsed().as_millis().min(360) as u16);
+            load = load.max(buf[21]);
+            received += 1;
+        }
+    }
+    Quality::summarize(addr.ip().octets(), samples, load)
+}
+pub(crate) async fn attach(fields: &mut SpecialFields) {
+    if option_env!("POOLAI_CUSTOMER_BUILD") != Some("1") || Config::is_proxy() || use_ws() {
+        return;
+    }
+    let _ = crate::relay_directory::nodes();
+    let addresses = crate::relay_directory::quality_nodes();
+    if addresses.is_empty() {
+        return;
+    }
+    static LIMIT: hbb_common::tokio::sync::Semaphore =
+        hbb_common::tokio::sync::Semaphore::const_new(2);
+    let Ok(_permit) = LIMIT.try_acquire() else {
+        return;
+    };
+    let probes = addresses
+        .iter()
+        .filter_map(|h| h.parse::<SocketAddrV4>().ok())
+        .map(probe);
+    if let Ok(results) = hbb_common::tokio::time::timeout(
+        Duration::from_millis(400),
+        hbb_common::futures::future::join_all(probes),
+    )
+    .await
+    {
+        Hints(results.into_iter().flatten().collect()).encode(fields);
+    }
+}
+#[cfg(test)]
+#[path = "../deploy/quality/hbbs.rs"]
+mod bridge;
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn route_quality_signalling() {
+        use hbb_common::{
+            protobuf::Message,
+            rendezvous_proto::{PunchHole, PunchHoleRequest},
+        };
+        let mut req = PunchHoleRequest::default();
+        let mut punch = PunchHole::default();
+        let q = Quality::summarize([1; 4], [Some(21); N], 83).unwrap();
+        Hints(vec![q]).encode(&mut req.special_fields);
+        let req = PunchHoleRequest::parse_from_bytes(&req.write_to_bytes().unwrap()).unwrap();
+        assert!(Hints::read(&punch.special_fields).0.is_empty());
+        bridge::forward(&req, &mut punch);
+        let punch = PunchHole::parse_from_bytes(&punch.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(Hints::read(&punch.special_fields).0, vec![q]);
+    }
+    use super::*;
+    #[test]
+    fn route_quality_ranking() {
+        let good = Quality::summarize([1; 4], [Some(40); N], 30).unwrap();
+        let mut lossy = [Some(10); N];
+        lossy[1] = None;
+        for bad in [
+            Quality::summarize([2; 4], lossy, 10).unwrap(),
+            Quality::summarize([2; 4], [Some(10); N], 98).unwrap(),
+            Quality::summarize(
+                [2; 4],
+                [
+                    Some(10),
+                    Some(60),
+                    Some(10),
+                    Some(60),
+                    Some(10),
+                    Some(60),
+                    Some(10),
+                    Some(60),
+                ],
+                10,
+            )
+            .unwrap(),
+        ] {
+            let mut fields = SpecialFields::default();
+            Hints(vec![good, bad]).encode(&mut fields);
+            let h = Hints::read(&fields);
+            let nodes: Vec<String> = vec!["1.1.1.1:21117".into(), "2.2.2.2:21117".into()];
+            assert!(
+                h.cost(&nodes[0], Duration::from_millis(15), &nodes)
+                    < h.cost(&nodes[1], Duration::from_millis(5), &nodes)
+            );
+            assert_eq!(h.cost(&nodes[0], Duration::ZERO, &[]), Duration::ZERO);
+        }
+        assert_eq!(Quality::summarize([1; 4], [None; N], 0), None);
+        for invalid in [
+            vec![good, good],
+            vec![Quality { load: 101, ..good }],
+            vec![Quality {
+                received: 0,
+                ..good
+            }],
+        ] {
+            let mut fields = SpecialFields::default();
+            Hints(invalid).encode(&mut fields);
+            assert!(Hints::read(&fields).0.is_empty());
+        }
+    }
+    #[hbb_common::tokio::test]
+    async fn route_quality_echo() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let echo = async {
+            let mut buf = [0; 22];
+            for i in 0..N {
+                let (_, src) = sock.recv_from(&mut buf).await.unwrap();
+                buf[21] = 77;
+                if i != 2 {
+                    for _ in 0..2 {
+                        sock.send_to(&buf, src).await.unwrap();
+                    }
+                }
+            }
+        };
+        let (q, _) = hbb_common::tokio::time::timeout(Duration::from_secs(3), async {
+            hbb_common::tokio::join!(probe(addr.to_string().parse().unwrap()), echo)
+        })
+        .await
+        .unwrap();
+        let q = q.unwrap();
+        assert_eq!((q.received, q.load), (7, 77));
+    }
+}

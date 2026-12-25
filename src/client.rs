@@ -979,7 +979,7 @@ impl Client {
         } else {
             transports.join("+")
         };
-        msg_out.set_punch_hole_request(PunchHoleRequest {
+        let mut punch = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
@@ -995,7 +995,9 @@ impl Client {
             // type despite force_relay instead of requiring TURN.
             webrtc_sdp_offer,
             ..Default::default()
-        });
+        };
+        crate::route_quality::attach(&mut punch.special_fields).await;
+        msg_out.set_punch_hole_request(punch);
         let webrtc_session_key = webrtc_offerer
             .as_ref()
             .and_then(|guard| guard.stream())

@@ -820,7 +820,7 @@ impl RendezvousMediator {
             return Ok(());
         }
         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
-        let relay_server = self.connection_relay(fla.relay_server.clone()).await;
+        let relay_server = self.connection_relay(fla.relay_server.clone(), Default::default()).await;
         remember_reported_relay(&relay_server, Instant::now());
         let relay = use_ws() || Config::is_proxy();
         let mut socket_addr_v6 = Default::default();
@@ -1169,7 +1169,7 @@ impl RendezvousMediator {
             )
             .await;
         }
-        let relay_server = self.connection_relay(ph.relay_server).await;
+        let relay_server = self.connection_relay(ph.relay_server, crate::route_quality::Hints::read(&ph.special_fields)).await;
         remember_reported_relay(&relay_server, Instant::now());
         // for ensure, websocket go relay directly
         // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
@@ -1381,7 +1381,7 @@ impl RendezvousMediator {
         Ok(())
     }
 
-    async fn connection_relay(&self, provided: String) -> String {
+    async fn connection_relay(&self, provided: String, hints: crate::route_quality::Hints) -> String {
         if option_env!("POOLAI_CUSTOMER_BUILD") != Some("1") {
             return self.get_relay_server(provided);
         }
@@ -1395,7 +1395,11 @@ impl RendezvousMediator {
         let Ok(_slot) = SLOTS.try_acquire() else { return self.get_relay_server(provided) };
         let key = crate::get_key(true).await;
         let nodes: Vec<_> = directory.iter().map(|(addr, name)| (addr.as_str(), name.as_str())).collect();
-        select_relay(&nodes, |host| relay_sample(host, &key))
+        let eligible = crate::relay_directory::quality_nodes();
+        let (key, hints, eligible) = (&key, &hints, &eligible);
+        select_relay(&nodes, hints.has_data(eligible), |host| async move {
+            relay_sample(host, key).await.map(|delay| hints.cost(host, delay, eligible))
+        })
             .await.map(str::to_owned).unwrap_or_else(|| self.get_relay_server(provided))
     }
 
@@ -1474,6 +1478,7 @@ async fn relay_sample(host: &str, key: &str) -> Option<Duration> {
 
 async fn select_relay<'a, F: std::future::Future<Output = Option<Duration>>>(
     nodes: &[(&'a str, &str)],
+    compare_paths: bool,
     probe: impl Fn(&'a str) -> F,
 ) -> Option<&'a str> {
     use hbb_common::futures::{stream, StreamExt};
@@ -1489,7 +1494,8 @@ async fn select_relay<'a, F: std::future::Future<Output = Option<Duration>>>(
         if let Some(candidate) = result {
             // A dead backup must not cost another full probe timeout on every connection.
             if best.is_none() && nodes.len() <= 4 {
-                deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(65));
+                let grace = if compare_paths { 250 } else { 65 };
+                deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(grace));
             }
             if best.map_or(true, |prior| candidate < prior) {
                 best = Some(candidate);
@@ -1511,7 +1517,7 @@ async fn verify_live_poolai_routes() {
         assert!(sample.is_some());
         assert_eq!(crate::relay_transport(host, "Relay"), format!("中继·{label}"));
     }
-    let selected = select_relay(crate::RELAY_NODES, |host| relay_sample(host, &key)).await;
+    let selected = select_relay(crate::RELAY_NODES, false, |host| relay_sample(host, &key)).await;
     assert!(selected.is_some());
     if let Some(host) = selected {
         println!("本次选择：{}", crate::relay_transport(host, "Relay"));
@@ -1523,15 +1529,15 @@ async fn relay_selection_rechecks_each_connection() {
     let nodes = [("jp", "东京"), ("cn", "上海"), ("new", "新增")];
     for (times, expected) in [([Some(30), Some(10), None], "cn"), ([Some(20), Some(50), None], "jp"),
         ([None, None, Some(10)], "new"), ([None, None, None], "jp")] {
-        let actual = select_relay(&nodes, |host| async move {
+        let actual = select_relay(&nodes, false, |host| async move {
             times[match host { "jp" => 0, "cn" => 1, _ => 2 }].map(Duration::from_millis)
         }).await;
         assert_eq!(actual, Some(expected));
     }
-    assert_eq!(select_relay(&nodes[1..2], |_| async { None }).await, Some("cn"));
-    assert_eq!(select_relay(&[], |_| async { None }).await, None);
+    assert_eq!(select_relay(&nodes[1..2], false, |_| async { None }).await, Some("cn"));
+    assert_eq!(select_relay(&[], false, |_| async { None }).await, None);
     // A healthy alternative wins even if the first endpoint never replies.
-    let stalled = select_relay(&nodes[..2], |host| async move {
+    let stalled = select_relay(&nodes[..2], false, |host| async move {
         if host == "jp" { std::future::pending().await } else { Some(Duration::from_millis(20)) }
     });
     assert!(matches!(tokio::time::timeout(Duration::from_millis(500), stalled).await, Ok(Some("cn"))));

@@ -20,6 +20,8 @@ struct Node {
     address: String,
     name: String,
     enabled: bool,
+    #[serde(default)]
+    quality_v1: bool,
 }
 #[derive(Deserialize)]
 struct Response {
@@ -29,6 +31,7 @@ struct Response {
 struct Snapshot {
     version: u64,
     nodes: Nodes,
+    quality: Vec<String>,
     refresh: Option<Instant>,
 }
 static DIRECTORY: OnceLock<Mutex<Snapshot>> = OnceLock::new();
@@ -38,7 +41,7 @@ fn defaults() -> Nodes {
         .map(|(a, n)| (a.to_string(), n.to_string()))
         .collect()
 }
-fn parse(body: &[u8]) -> Option<(u64, Nodes)> {
+fn parse(body: &[u8]) -> Option<(u64, Nodes, Vec<String>)> {
     let Response { code, data } = serde_json::from_slice(body).ok()?;
     if code != 0 || data.version == 0 || !(1..=16).contains(&data.nodes.len()) {
         return None;
@@ -46,6 +49,7 @@ fn parse(body: &[u8]) -> Option<(u64, Nodes)> {
     let mut addresses = HashSet::new();
     let mut names = HashSet::new();
     let mut rows = Vec::new();
+    let mut quality = Vec::new();
     for node in data.nodes {
         let addr = node.address.parse::<SocketAddrV4>().ok()?;
         let ip = addr.ip();
@@ -76,11 +80,14 @@ fn parse(body: &[u8]) -> Option<(u64, Nodes)> {
         {
             return None;
         }
+        if node.quality_v1 {
+            quality.push(node.address.clone());
+        }
         rows.push((node.address, node.name));
     }
-    Some((data.version, rows))
+    Some((data.version, rows, quality))
 }
-fn fetch() -> Option<(u64, Nodes)> {
+fn fetch() -> Option<(u64, Nodes, Vec<String>)> {
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
@@ -103,6 +110,7 @@ pub(crate) fn nodes() -> Nodes {
         Mutex::new(Snapshot {
             version: 0,
             nodes: defaults(),
+            quality: vec![],
             refresh: None,
         })
     });
@@ -123,16 +131,25 @@ pub(crate) fn nodes() -> Nodes {
     let _ = std::thread::Builder::new()
         .name("relay-directory".into())
         .spawn(move || {
-            if let Some((version, nodes)) = fetch() {
+            if let Some((version, nodes, quality)) = fetch() {
                 if let Ok(mut state) = store.lock() {
                     if version > state.version {
                         state.version = version;
                         state.nodes = nodes;
+                        state.quality = quality;
                     }
                 }
             }
         });
     current
+}
+pub(crate) fn quality_nodes() -> Vec<String> {
+    DIRECTORY
+        .get()
+        .and_then(|d| d.lock().ok())
+        .filter(|d| d.version > 0)
+        .map(|d| d.quality.clone())
+        .unwrap_or_default()
 }
 #[cfg(test)]
 mod tests {
@@ -148,7 +165,13 @@ mod tests {
                     .as_bytes(),
             )
         };
-        assert!(read(serde_json::json!([node])).is_some());
+        assert!(read(serde_json::json!([node])).unwrap().2.is_empty());
+        let mut enabled = node.clone();
+        enabled["quality_v1"] = true.into();
+        assert_eq!(
+            read(serde_json::json!([enabled])).unwrap().2,
+            vec!["47.103.120.1:21117"]
+        );
         assert!(read(serde_json::json!([])).is_none());
         assert!(read(serde_json::json!([node, node])).is_none());
         for addr in [
