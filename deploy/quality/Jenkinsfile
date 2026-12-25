@@ -1,0 +1,25 @@
+pipeline {
+    agent { label 'sub-ci-release' }
+    options { disableConcurrentBuilds(); skipDefaultCheckout(true); timeout(time: 60, unit: 'MINUTES') }
+    stages {
+        stage('核对生产源') {
+            steps {
+                deleteDir()
+                checkout scm
+                sh """#!/bin/bash
+set -euo pipefail
+git fetch origin refs/heads/main refs/tags/poolai-v1.5.24:refs/tags/poolai-v1.5.24
+test "\$(git rev-parse HEAD)" = "\$(git rev-parse FETCH_HEAD)"
+test "\$(git rev-parse HEAD)" = "\$(git rev-parse 'refs/tags/poolai-v1.5.24^{commit}')"
+git rev-parse HEAD > revision.txt
+"""
+            }
+        }
+        stage('验证探测服务与信令转发并生成独立制品') {
+            steps {
+                sh 'bash deploy/quality/build.sh'
+                archiveArtifacts artifacts: 'revision.txt,deploy/quality/out/*', fingerprint: true
+            }
+        }
+    }
+}

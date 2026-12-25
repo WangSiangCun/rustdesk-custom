@@ -1,0 +1,27 @@
+[Unit]
+Description=PoolAIDesk relay quality responder
+After=network-online.target
+StartLimitBurst=3
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/poolaidesk-quality/node.conf
+ExecStart=/usr/bin/python3 -IB /opt/poolaidesk-quality/current/agent.py --interface ${INTERFACE} --mbps ${MBPS}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+MemoryMax=64M
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target
