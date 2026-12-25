@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const URL: &str = "https://poolai.chat/api/v1/desk/relays";
+const URL: &str = "https://mis.poolai.chat/api/v1/desk/relays";
 type Nodes = Vec<(String, String)>;
 #[derive(Deserialize)]
 struct Directory {
@@ -32,6 +32,7 @@ struct Snapshot {
     version: u64,
     nodes: Nodes,
     quality: Vec<String>,
+    validated: Option<Instant>,
     refresh: Option<Instant>,
 }
 static DIRECTORY: OnceLock<Mutex<Snapshot>> = OnceLock::new();
@@ -111,6 +112,7 @@ pub(crate) fn nodes() -> Nodes {
             version: 0,
             nodes: defaults(),
             quality: vec![],
+            validated: None,
             refresh: None,
         })
     });
@@ -136,8 +138,12 @@ pub(crate) fn nodes() -> Nodes {
                     if version > state.version {
                         state.version = version;
                         state.nodes = nodes;
-                        state.quality = quality;
+                    } else if version != state.version || nodes != state.nodes {
+                        return;
                     }
+                    // Capability rollouts do not change the operator-managed address list.
+                    state.quality = quality;
+                    state.validated = Some(Instant::now());
                 }
             }
         });
@@ -147,7 +153,10 @@ pub(crate) fn quality_nodes() -> Vec<String> {
     DIRECTORY
         .get()
         .and_then(|d| d.lock().ok())
-        .filter(|d| d.version > 0)
+        .filter(|d| {
+            d.validated
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(180))
+        })
         .map(|d| d.quality.clone())
         .unwrap_or_default()
 }
