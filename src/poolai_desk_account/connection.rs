@@ -11,6 +11,19 @@ pub struct Incoming {
     valid: Option<watch::Receiver<bool>>,
 }
 
+fn lease_check_timer() -> tokio::time::Interval {
+    let period = std::time::Duration::from_secs(2);
+    tokio::time::interval_at(tokio::time::Instant::now() + period, period)
+}
+
+fn local_lease_is_current(
+    epoch: Option<&watch::Receiver<u64>>,
+    valid: Option<&watch::Receiver<bool>>,
+) -> bool {
+    epoch.is_some_and(|epoch| !epoch.has_changed().unwrap_or(true))
+        && valid.is_some_and(|valid| valid.has_changed().is_ok() && *valid.borrow())
+}
+
 impl Incoming {
     pub async fn new(stream: &Stream) -> Self {
         if WORKER.get().is_none() && Config::get_option(STORE_KEY).is_empty() {
@@ -72,7 +85,7 @@ impl Incoming {
         let monitor_lease = lease.clone();
         let mut monitor_epoch = epoch.clone();
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut timer = lease_check_timer();
             loop {
                 tokio::select! {
                     _ = send.closed() => return,
@@ -93,22 +106,13 @@ impl Incoming {
         let Some(lease) = self.lease.as_ref() else {
             return Ok(());
         };
-        if ACCESS.blocked()
-            || self
-                .epoch
-                .as_ref()
-                .map_or(true, |epoch| epoch.has_changed().unwrap_or(true))
-            || self.valid.as_ref().map_or(true, |valid| !*valid.borrow())
-        {
+        let epoch = self.epoch.as_ref();
+        let valid = self.valid.as_ref();
+        if ACCESS.blocked() || !local_lease_is_current(epoch, valid) {
             return Err(Error::Denied);
         }
         request_host(Command::Check(lease.clone())).await?;
-        if ACCESS.blocked()
-            || self
-                .epoch
-                .as_ref()
-                .map_or(true, |epoch| epoch.has_changed().unwrap_or(true))
-        {
+        if ACCESS.blocked() || !local_lease_is_current(epoch, valid) {
             return Err(Error::Denied);
         }
         Ok(())
@@ -168,4 +172,45 @@ pub async fn attach_claim(
     request.poolai_interlink_claim = bytes.into();
     request.password.clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_lease_checks_wait_a_full_period() {
+        let start = tokio::time::Instant::now();
+        let mut timer = lease_check_timer();
+        for seconds in [2, 4] {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(1999), timer.tick())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                timer.tick().await,
+                start + std::time::Duration::from_secs(seconds)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_lease_rejects_revocation_during_a_successful_check() {
+        for revoke_monitor in [true, false] {
+            let (epoch_send, epoch) = watch::channel(0);
+            let (valid_send, valid) = watch::channel(true);
+            let (complete, response) = oneshot::channel();
+            assert!(local_lease_is_current(Some(&epoch), Some(&valid)));
+            let check = async { response.await.unwrap() };
+            if revoke_monitor {
+                valid_send.send_replace(false);
+            } else {
+                epoch_send.send_replace(1);
+            }
+            complete.send(true).unwrap();
+            assert!(check.await);
+            assert!(!local_lease_is_current(Some(&epoch), Some(&valid)));
+        }
+    }
 }

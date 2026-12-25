@@ -15,6 +15,7 @@ mod server;
 pub use self::server::*;
 mod client;
 mod stream_tuning;
+mod performance_diagnostics;
 #[cfg(any(feature = "flutter", test))]
 mod frame_interpolation;
 mod lan;

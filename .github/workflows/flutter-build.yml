@@ -458,6 +458,7 @@ jobs:
         shell: bash
         run: |
           # The build's own features, so the tests see the code that ships.
+          node --test .github/scripts/test-a7-sequence.cjs
           FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
           cargo test --locked --release --lib --features "$FEATURES"
           # Its Windows tests run nowhere else.
@@ -1286,6 +1287,7 @@ jobs:
         run: |
           # The build's own features, so the tests see the code that ships. MACOSX_DEPLOYMENT_TARGET
           # comes from the build step's export.
+          node --test .github/scripts/test-a7-sequence.cjs
           FEATURES=$(./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
           cargo test --locked --release --lib --features "$FEATURES"
           # Opt-in, and its macOS tests run nowhere else.

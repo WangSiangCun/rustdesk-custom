@@ -23,7 +23,10 @@ use super::{display_service::check_display_changed, service::ServiceTmpl, video_
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
-use crate::privacy_mode::{get_privacy_mode_conn_id, INVALID_PRIVACY_MODE_CONN_ID};
+use crate::{
+    performance_diagnostics::CaptureDiagnostics,
+    privacy_mode::{get_privacy_mode_conn_id, INVALID_PRIVACY_MODE_CONN_ID},
+};
 #[cfg(windows)]
 use crate::{
     platform::windows::is_process_consent_running,
@@ -753,8 +756,20 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
+    let mut diagnostics = CaptureDiagnostics::default();
+    let mut diagnostics_summary_at = Instant::now();
 
     while sp.ok() {
+        if diagnostics_summary_at.elapsed() >= Duration::from_secs(5) {
+            log::debug!(
+                "C13 capture source={:?} display={} cumulative={:?} window_ms={}",
+                vs.source,
+                display_idx,
+                diagnostics,
+                diagnostics_summary_at.elapsed().as_millis(),
+            );
+            diagnostics_summary_at = Instant::now();
+        }
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         check_qos(
@@ -833,10 +848,12 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
+        diagnostics.capture_calls += 1;
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
+                    diagnostics.valid_capture_frames += 1;
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -930,6 +947,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         match res {
             Err(ref e) if e.kind() == WouldBlock => {
+                diagnostics.capture_would_block += 1;
                 #[cfg(windows)]
                 if dxgi_recovery_started
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
@@ -994,6 +1012,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 )?;
             }
             Err(err) => {
+                diagnostics.capture_errors += 1;
                 #[cfg(windows)]
                 // The display-change check can restart capture before error handling below.
                 let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
@@ -1038,6 +1057,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let mut fetched_conn_ids = HashSet::new();
         let timeout_millis = 3_000u64;
         let wait_begin = Instant::now();
+        diagnostics.fetch_wait_calls += 1;
         while wait_begin.elapsed().as_millis() < timeout_millis as _ {
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
@@ -1049,6 +1069,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        diagnostics.fetch_wait_us += wait_begin.elapsed().as_micros().min(u64::MAX as u128) as u64;
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)

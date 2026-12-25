@@ -31,6 +31,7 @@ use crate::{
     create_symmetric_key_msg, decode_id_pk, decode_id_pk_dtls, dtls_fingerprint_bound, get_rs_pk,
     is_keyboard_mode_supported,
     kcp_stream::KcpStream,
+    performance_diagnostics::{ObservedFrame, VideoDiagnostics, VideoStage},
     secure_tcp, secure_tcp_required,
     ui_interface::{get_builtin_option, resolve_avatar_url, use_texture_render},
     ui_session_interface::{InvokeUiSession, Session},
@@ -505,6 +506,8 @@ impl Client {
             }
         };
 
+        let route_quality = crate::route_quality::Round::start();
+
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
         if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
@@ -569,6 +572,7 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
+            &route_quality,
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -597,6 +601,7 @@ impl Client {
             rendezvous_server,
             servers,
             contained,
+            &route_quality,
         )
         .boxed();
         // A relay result on one punch must not immediately preempt the other
@@ -617,10 +622,11 @@ impl Client {
             .await;
         }
         let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
+        let result = match select_ok(connect_futures).await {
             Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
             Err(e) => Err(e),
-        }
+        };
+        result
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -834,6 +840,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        route_quality: &crate::route_quality::Round,
     ) -> ResultType<(
         (
             Stream,
@@ -1005,7 +1012,9 @@ impl Client {
         let mut webrtc_sdp_answer = String::new();
         let mut pending_webrtc_ice = Vec::<String>::new();
         'punch_attempts: for i in 1..=3 {
-            crate::route_quality::attach(&mut msg_out.mut_punch_hole_request().special_fields).await;
+            route_quality
+                .attach(i, &mut msg_out.mut_punch_hole_request().special_fields)
+                .await;
             log::info!(
                 "#{} {} punch attempt with {}, id: {}",
                 i,
@@ -4051,7 +4060,7 @@ impl LoginConfigHandler {
 /// Media data.
 pub enum MediaData {
     VideoQueue,
-    VideoFrame(Box<VideoFrame>),
+    VideoFrame(Box<ObservedFrame<VideoFrame>>),
     AudioFrame(Box<AudioFrame>),
     AudioFormat(AudioFormat),
     Reset,
@@ -4069,11 +4078,12 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<ObservedFrame<VideoFrame>>>>,
     fps: Arc<RwLock<Option<usize>>>,
     decode_us: Arc<std::sync::atomic::AtomicUsize>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    diagnostics: Arc<VideoDiagnostics>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4099,15 +4109,19 @@ pub fn start_video_thread<F, T>(
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
-                                *vf
+                                diagnostics.dequeued(&vf, std::time::Instant::now());
+                                vf.frame
                             }
                             MediaData::VideoQueue => {
                                 if let Some(vf) = video_queue.read().unwrap().pop() {
+                                    diagnostics.dequeued(&vf, std::time::Instant::now());
                                     if discard_queue.read().unwrap().clone() {
+                                        diagnostics.record(VideoStage::DiscardedBeforeDecode);
                                         continue;
                                     }
-                                    vf
+                                    vf.frame
                                 } else {
+                                    diagnostics.record(VideoStage::EmptyQueueWake);
                                     continue;
                                 }
                             }
@@ -4141,8 +4155,10 @@ pub fn start_video_thread<F, T>(
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
                             let decode_start = std::time::Instant::now();
+                            diagnostics.record(VideoStage::DecodeCalls);
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    diagnostics.record(VideoStage::DecodeReadyMessages);
                                     decode_us.store(
                                         decode_start.elapsed().as_micros().max(1) as usize,
                                         std::sync::atomic::Ordering::Relaxed,
@@ -4192,10 +4208,11 @@ pub fn start_video_thread<F, T>(
                                     // 3. If the error does not occur. Switch from A to display B. The error occurs.
                                     //
                                     // to-do: fix the error
+                                    diagnostics.record(VideoStage::DecodeErrors);
                                     log::error!("handle video frame error, {}", e);
                                     session.refresh_video(display as _);
                                 }
-                                _ => {}
+                                Ok(false) => diagnostics.record(VideoStage::DecodeNoOutput),
                             }
                         }
 

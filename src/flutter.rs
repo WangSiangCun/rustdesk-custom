@@ -627,6 +627,7 @@ impl FlutterHandler {
     }
 
     pub(crate) fn close_event_stream(&self, session_id: SessionID) {
+        self.frame_interpolation.disable();
         // to-do: Make sure the following logic is correct.
         // No need to remove the display handler, because it will be removed when the connection is closed.
         if let Some(session) = self.session_handlers.write().unwrap().get_mut(&session_id) {
@@ -721,7 +722,12 @@ impl InvokeUiSession for FlutterHandler {
     fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _cursor_embedded: bool, _scale: f64) {}
 
     fn update_privacy_mode(&self) {
+        self.frame_interpolation.disable();
         self.push_event::<&str>("update_privacy_mode", &[], &[]);
+    }
+
+    fn stop_frame_interpolation(&self) {
+        self.frame_interpolation.disable();
     }
 
     fn set_permission(&self, name: &str, value: bool) {
@@ -2160,11 +2166,13 @@ pub mod sessions {
     #[inline]
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
         let mut remove_peer_key = None;
+        let mut interpolation = None;
         for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
             let remove_ret = write_lock.remove(id);
             match remove_ret {
                 Some(_) => {
+                    interpolation = Some(s.ui_handler.frame_interpolation.clone());
                     if write_lock.is_empty() {
                         remove_peer_key = Some(peer_key.clone());
                     } else {
@@ -2174,6 +2182,9 @@ pub mod sessions {
                 }
                 None => {}
             }
+        }
+        if let Some(interpolation) = interpolation {
+            interpolation.disable();
         }
         let s = SESSIONS.write().unwrap().remove(&remove_peer_key?);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2410,6 +2421,42 @@ pub mod sessions {
     mod tests {
         use super::*;
         use hbb_common::{config::OVERWRITE_LOCAL_SETTINGS, tokio::sync::mpsc};
+
+        #[test]
+        fn privacy_and_session_cleanup_stop_interpolation_without_treating_input_as_video() {
+            let session = FlutterSession::default();
+            let controller = &session.frame_interpolation;
+            controller.enable(|_| false).unwrap();
+            session.set_permission("keyboard", false);
+            assert!(controller.enabled());
+            session.update_privacy_mode();
+            assert!(!controller.enabled());
+
+            controller.enable(|_| false).unwrap();
+            session.stop_frame_interpolation();
+            assert!(!controller.enabled());
+
+            controller.enable(|_| false).unwrap();
+            session.close_event_stream(SessionID::new_v4());
+            assert!(!controller.enabled());
+
+            let session_id = SessionID::new_v4();
+            session
+                .session_handlers
+                .write()
+                .unwrap()
+                .insert(session_id, Default::default());
+            SESSIONS.write().unwrap().insert(
+                (
+                    "interpolation-lifecycle-test".into(),
+                    ConnType::DEFAULT_CONN,
+                ),
+                session.clone(),
+            );
+            controller.enable(|_| false).unwrap();
+            assert!(remove_session_by_session_id(&session_id).is_some());
+            assert!(!controller.enabled());
+        }
 
         #[test]
         fn closing_last_desktop_window_stops_same_peer_connections_before_ui_cleanup() {

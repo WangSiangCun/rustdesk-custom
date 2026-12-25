@@ -357,13 +357,15 @@ impl Default for Counters {
 }
 
 struct Worker {
-    sender: Option<mpsc::SyncSender<Frame>>,
-    pending: Arc<AtomicBool>,
+    sender: Option<mpsc::SyncSender<()>>,
+    pending: Arc<Mutex<Option<Frame>>>,
+    stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
         self.sender.take();
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
@@ -390,8 +392,9 @@ impl Controller {
     }
 
     pub fn disable(&self) {
+        let mut worker = self.worker.lock().unwrap();
+        worker.take();
         self.enabled.store(false, Ordering::Release);
-        self.worker.lock().unwrap().take();
         let mut c = self.counters.lock().unwrap();
         c.sample.state = "Interpolation off";
         c.real = 0;
@@ -405,11 +408,14 @@ impl Controller {
     where
         F: FnMut(&mut Frame) -> bool + Send + 'static,
     {
-        self.disable();
-        let (sender, receiver) = mpsc::sync_channel::<Frame>(1);
+        let mut worker = self.worker.lock().unwrap();
+        worker.take();
+        let (sender, receiver) = mpsc::sync_channel(1);
         let enabled = self.enabled.clone();
-        let pending = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(Mutex::new(None::<Frame>));
         let pending_worker = pending.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_worker = stopped.clone();
         let counters = self.counters.clone();
         *counters.lock().unwrap() = Counters::default();
         counters.lock().unwrap().sample.state = "Waiting for real frames";
@@ -419,9 +425,11 @@ impl Controller {
             .spawn(move || {
                 let mut previous: Option<Frame> = None;
                 let mut scratch = Vec::new();
-                while let Ok(mut current) = receiver.recv() {
-                    pending_worker.store(false, Ordering::Release);
-                    if !enabled.load(Ordering::Acquire) {
+                while receiver.recv().is_ok() {
+                    let Some(mut current) = pending_worker.lock().unwrap().take() else {
+                        continue;
+                    };
+                    if stopped_worker.load(Ordering::Acquire) {
                         break;
                     }
                     let old = previous.take();
@@ -476,7 +484,8 @@ impl Controller {
                                     display: current.display,
                                     received: current.received,
                                 };
-                                if enabled.load(Ordering::Acquire) && render(&mut generated) {
+                                if !stopped_worker.load(Ordering::Acquire) && render(&mut generated)
+                                {
                                     counters.lock().unwrap().generated += 1;
                                 }
                                 scratch = generated.pixels;
@@ -489,8 +498,18 @@ impl Controller {
                                 }
                             }
                             Midpoint::BudgetExceeded | Midpoint::Unsupported => {
-                                if render(&mut current) {
+                                if !stopped_worker.load(Ordering::Acquire) && render(&mut current) {
                                     counters.lock().unwrap().real += 1;
+                                }
+                                // Serialize the last waiting real frame with submit so direct
+                                // rendering cannot overtake it, even under a continuous source.
+                                let mut pending = pending_worker.lock().unwrap();
+                                if let Some(mut latest) = pending.take() {
+                                    if !stopped_worker.load(Ordering::Acquire)
+                                        && render(&mut latest)
+                                    {
+                                        counters.lock().unwrap().real += 1;
+                                    }
                                 }
                                 enabled.store(false, Ordering::Release);
                                 break;
@@ -504,7 +523,7 @@ impl Controller {
                         c.sample.state = reason;
                         c.sample.work_ms = 0.0;
                     }
-                    if enabled.load(Ordering::Acquire) && render(&mut current) {
+                    if !stopped_worker.load(Ordering::Acquire) && render(&mut current) {
                         counters.lock().unwrap().real += 1;
                     }
                     if scratch.len() != current.pixels.len() {
@@ -516,15 +535,17 @@ impl Controller {
             });
         match spawn {
             Ok(thread) => {
-                *self.worker.lock().unwrap() = Some(Worker {
+                *worker = Some(Worker {
                     sender: Some(sender),
                     pending,
+                    stopped,
                     thread: Some(thread),
                 });
                 Ok(())
             }
             Err(error) => {
-                self.disable();
+                self.enabled.store(false, Ordering::Release);
+                self.counters.lock().unwrap().sample.state = "Interpolation off";
                 Err(error)
             }
         }
@@ -543,25 +564,26 @@ impl Controller {
         let Some(worker) = worker.as_ref() else {
             return false;
         };
-        // At most one waiting frame; do not copy or accumulate a decoding backlog.
-        if worker.pending.swap(true, Ordering::AcqRel) {
-            return true;
+        let mut pending = worker.pending.lock().unwrap();
+        // The worker can finish its fallback while submit waits for this lock.
+        if !self.enabled() {
+            return false;
         }
-        let frame = Frame {
+        // Keep one waiting real frame, replacing stale pixels rather than the latest input.
+        *pending = Some(Frame {
             pixels: pixels.to_vec(),
             layout,
             align,
             display,
             received: Instant::now(),
-        };
-        let sent = worker
-            .sender
-            .as_ref()
-            .is_some_and(|sender| sender.try_send(frame).is_ok());
-        if !sent {
-            worker.pending.store(false, Ordering::Release);
+        });
+        match worker.sender.as_ref().map(|sender| sender.try_send(())) {
+            Some(Ok(()) | Err(mpsc::TrySendError::Full(()))) => true,
+            _ => {
+                pending.take();
+                false
+            }
         }
-        sent
     }
 
     pub fn statistics(&self) -> Statistics {
@@ -616,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_path_is_untouched_and_only_one_frame_can_wait() {
+    fn disabled_path_is_untouched_and_only_the_latest_frame_can_wait() {
         let controller = Controller::default();
         let layout = Layout {
             width: 256,
@@ -646,7 +668,7 @@ mod tests {
         pixels[0] = 99;
         assert!(controller.submit(&pixels, layout, 4, 0));
         release.send(()).unwrap();
-        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 42);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 99);
         controller.disable();
         assert!(!controller.enabled());
         assert!(!controller.submit(&pixels, layout, 4, 0));
@@ -655,6 +677,123 @@ mod tests {
         assert_eq!(stats.generated, 0.0);
         assert_eq!(stats.state, "Interpolation off");
         assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn stopped_interpolation_hands_off_only_after_the_latest_real_frame() {
+        let controller = Controller::default();
+        let layout = Layout {
+            width: 64,
+            height: 64,
+            stride: 256,
+        };
+        let base = Instant::now() + Duration::from_secs(60);
+        let (rendered, receive) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        controller
+            .enable(move |frame| {
+                let value = frame.pixels[0];
+                if value == 0 {
+                    // Make the next pair unsupported without a wall-clock budget race.
+                    frame.pixels.clear();
+                    frame.received = base;
+                }
+                rendered.send(value).unwrap();
+                if value == 42 || value == 99 {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                true
+            })
+            .unwrap();
+        assert!(controller.submit(&vec![0; layout.stride * layout.height], layout, 4, 0));
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        {
+            let worker = controller.worker.lock().unwrap();
+            let worker = worker.as_ref().unwrap();
+            *worker.pending.lock().unwrap() = Some(Frame {
+                pixels: vec![42; layout.stride * layout.height],
+                layout,
+                align: 4,
+                display: 0,
+                received: base + Duration::from_millis(33),
+            });
+            worker.sender.as_ref().unwrap().try_send(()).unwrap();
+        }
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 42);
+        assert_eq!(
+            controller.statistics().state,
+            "Interpolation stopped: unsupported image"
+        );
+        assert!(controller.enabled());
+        assert!(controller.submit(&vec![99; layout.stride * layout.height], layout, 4, 0));
+        release.send(()).unwrap();
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 99);
+        assert!(controller.enabled());
+        thread::scope(|scope| {
+            let handoff = scope.spawn(|| {
+                controller.submit(&vec![100; layout.stride * layout.height], layout, 4, 0)
+            });
+            release.send(()).unwrap();
+            assert!(!handoff.join().unwrap());
+        });
+        controller
+            .worker
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .thread
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!controller.enabled());
+        assert!(!controller.submit(&vec![100; layout.stride * layout.height], layout, 4, 0));
+        assert!(receive.try_recv().is_err());
+    }
+
+    #[test]
+    fn disable_joins_old_generation_before_reenable() {
+        let controller = Controller::default();
+        let layout = Layout {
+            width: 64,
+            height: 64,
+            stride: 256,
+        };
+        let (rendered, receive) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        controller
+            .enable(move |frame| {
+                rendered.send(frame.pixels[0]).unwrap();
+                if frame.pixels[0] == 0 {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                true
+            })
+            .unwrap();
+        assert!(controller.submit(&vec![0; layout.stride * layout.height], layout, 4, 0));
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        assert!(controller.submit(&vec![99; layout.stride * layout.height], layout, 4, 0));
+        thread::scope(|scope| {
+            let stop = scope.spawn(|| controller.disable());
+            release.send(()).unwrap();
+            stop.join().unwrap();
+        });
+        assert!(!controller.enabled());
+        // A pre-cancellation render may finish, but the old callback must be gone.
+        while receive.try_recv().is_ok() {}
+        assert_eq!(receive.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let (rendered, receive) = mpsc::channel();
+        controller
+            .enable(move |frame| {
+                rendered.send(frame.pixels[0]).unwrap();
+                true
+            })
+            .unwrap();
+        assert!(controller.submit(&vec![100; layout.stride * layout.height], layout, 4, 0));
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 100);
+        controller.disable();
+        assert_eq!(receive.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     fn scene(offset: usize) -> Vec<u8> {
@@ -771,23 +910,18 @@ mod tests {
             (266, 1, "Interpolation bypass: display or size changed"),
         ];
         for (index, (offset, display, state)) in cases.into_iter().enumerate() {
-            controller
-                .worker
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .sender
-                .as_ref()
-                .unwrap()
-                .send(Frame {
+            {
+                let worker = controller.worker.lock().unwrap();
+                let worker = worker.as_ref().unwrap();
+                *worker.pending.lock().unwrap() = Some(Frame {
                     pixels: vec![index as u8; layout.stride * layout.height],
                     layout,
                     align: 4,
                     display,
                     received: base + Duration::from_millis(offset),
-                })
-                .unwrap();
+                });
+                worker.sender.as_ref().unwrap().try_send(()).unwrap();
+            }
             assert_eq!(
                 received.recv_timeout(Duration::from_secs(2)).unwrap(),
                 index as u8

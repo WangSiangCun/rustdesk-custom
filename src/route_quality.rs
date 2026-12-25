@@ -1,13 +1,21 @@
 //! PoolAIDesk quality v1: optional hints, never an authority for relay addresses.
 use hbb_common::{
     config::{use_ws, Config},
+    futures::{
+        future::{BoxFuture, Shared},
+        FutureExt,
+    },
     protobuf::{SpecialFields, UnknownValueRef},
     tokio::{
         net::UdpSocket,
         time::{timeout_at, Instant},
     },
 };
-use std::{net::SocketAddrV4, time::Duration};
+use std::{
+    net::SocketAddrV4,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 // hbbs must explicitly copy this extension from PunchHoleRequest to PunchHole.
 const FIELD: u32 = 51021;
@@ -21,7 +29,7 @@ struct Quality {
     received: u8,
     load: u8,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Hints(Vec<Quality>);
 impl Quality {
     fn summarize(ip: [u8; 4], samples: [Option<u16>; N], load: u8) -> Option<Self> {
@@ -157,54 +165,149 @@ async fn probe(addr: SocketAddrV4) -> Option<Quality> {
     }
     Quality::summarize(addr.ip().octets(), samples, load)
 }
-pub(crate) async fn attach(fields: &mut SpecialFields) {
-    attach_with(
-        fields,
+type Sample = Shared<BoxFuture<'static, Hints>>;
+struct Measurement {
+    addresses: Vec<String>,
+    result: Sample,
+    task: hbb_common::tokio::task::JoinHandle<()>,
+}
+#[derive(Default)]
+struct RoundState {
+    attempt: usize,
+    measurement: Option<Arc<Measurement>>,
+}
+#[derive(Default)]
+pub(crate) struct Round(Mutex<RoundState>);
+impl Round {
+    pub(crate) fn start() -> Self {
+        let round = Self::default();
+        round.prepare(1, eligible_addresses(), probe);
+        round
+    }
+
+    fn cancel(&self) {
+        if let Some(measurement) = self.0.lock().unwrap().measurement.take() {
+            measurement.task.abort();
+        }
+    }
+
+    fn prepare<F: std::future::Future<Output = Option<Quality>> + Send + 'static>(
+        &self,
+        attempt: usize,
+        addresses: Option<Vec<String>>,
+        measure: impl Fn(SocketAddrV4) -> F + Send + 'static,
+    ) -> Option<Arc<Measurement>> {
+        let mut state = self.0.lock().unwrap();
+        if attempt < state.attempt {
+            return None;
+        }
+        if attempt != state.attempt
+            || state.measurement.as_ref().map(|m| &m.addresses) != addresses.as_ref()
+        {
+            if let Some(previous) = state.measurement.take() {
+                previous.task.abort();
+            }
+        }
+        state.attempt = attempt;
+        let addresses = addresses?;
+        if let Some(measurement) = &state.measurement {
+            return Some(measurement.clone());
+        }
+        static LIMIT: hbb_common::tokio::sync::Semaphore =
+            hbb_common::tokio::sync::Semaphore::const_new(2);
+        let permit = LIMIT.try_acquire().ok()?;
+        let (tx, rx) = hbb_common::tokio::sync::oneshot::channel();
+        let hosts = addresses.clone();
+        let deadline = Instant::now() + Duration::from_millis(400);
+        let task = hbb_common::tokio::spawn(async move {
+            let _permit = permit;
+            let probes = hosts
+                .iter()
+                .filter_map(|h| h.parse::<SocketAddrV4>().ok())
+                .map(measure);
+            let hints = timeout_at(deadline, hbb_common::futures::future::join_all(probes))
+                .await
+                .map(|results| Hints(results.into_iter().flatten().collect()))
+                .unwrap_or_default();
+            let _ = tx.send(hints);
+        });
+        let measurement = Arc::new(Measurement {
+            addresses,
+            result: async { rx.await.unwrap_or_default() }.boxed().shared(),
+            task,
+        });
+        state.measurement = Some(measurement.clone());
+        Some(measurement)
+    }
+
+    pub(crate) async fn attach(&self, attempt: usize, fields: &mut SpecialFields) {
+        self.attach_with(attempt, fields, eligible_addresses, probe)
+            .await;
+    }
+
+    async fn attach_with<F: std::future::Future<Output = Option<Quality>> + Send + 'static>(
+        &self,
+        attempt: usize,
+        fields: &mut SpecialFields,
+        addresses: impl Fn() -> Option<Vec<String>>,
+        measure: impl Fn(SocketAddrV4) -> F + Send + 'static,
+    ) {
+        fields.mut_unknown_fields().remove(FIELD);
+        let Some(measurement) = self.prepare(attempt, addresses(), measure) else {
+            return;
+        };
+        let hints = measurement.result.clone().await;
+        // Recheck expiry and transport policy after awaiting; a cancelled/replaced sample
+        // must not be attached even if its task had already completed.
+        let permitted = addresses().as_ref() == Some(&measurement.addresses);
+        let mut state = self.0.lock().unwrap();
+        if !state
+            .measurement
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &measurement))
+        {
+            return;
+        }
+        if permitted {
+            hints.encode(fields);
+        } else if let Some(previous) = state.measurement.take() {
+            previous.task.abort();
+        }
+    }
+}
+impl Drop for Round {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+fn eligible_addresses() -> Option<Vec<String>> {
+    eligible_with(
         option_env!("POOLAI_CUSTOMER_BUILD") == Some("1"),
         || Config::is_proxy() || use_ws(),
         || {
             (
-                crate::relay_directory::nodes().len(),
+                crate::relay_directory::nodes()
+                    .into_iter()
+                    .map(|(host, _)| host)
+                    .collect(),
                 crate::relay_directory::quality_nodes(),
             )
         },
-        probe,
     )
-    .await;
 }
-
-async fn attach_with<F: std::future::Future<Output = Option<Quality>>>(
-    fields: &mut SpecialFields,
+fn eligible_with(
     enabled: bool,
     via_proxy: impl FnOnce() -> bool,
-    directory: impl FnOnce() -> (usize, Vec<String>),
-    measure: impl Fn(SocketAddrV4) -> F,
-) {
-    fields.mut_unknown_fields().remove(FIELD);
+    directory: impl FnOnce() -> (Vec<String>, Vec<String>),
+) -> Option<Vec<String>> {
     if !enabled || via_proxy() {
-        return;
+        return None;
     }
-    let (count, addresses) = directory();
-    if addresses.is_empty() || addresses.len() != count {
-        return;
-    }
-    static LIMIT: hbb_common::tokio::sync::Semaphore =
-        hbb_common::tokio::sync::Semaphore::const_new(2);
-    let Ok(_permit) = LIMIT.try_acquire() else {
-        return;
-    };
-    let probes = addresses
-        .iter()
-        .filter_map(|h| h.parse::<SocketAddrV4>().ok())
-        .map(measure);
-    if let Ok(results) = hbb_common::tokio::time::timeout(
-        Duration::from_millis(400),
-        hbb_common::futures::future::join_all(probes),
-    )
-    .await
-    {
-        Hints(results.into_iter().flatten().collect()).encode(fields);
-    }
+    let (nodes, addresses) = directory();
+    (!addresses.is_empty()
+        && addresses.len() == nodes.len()
+        && nodes.iter().all(|host| addresses.contains(host)))
+    .then_some(addresses)
 }
 #[cfg(test)]
 #[path = "../deploy/quality/hbbs.rs"]
@@ -280,58 +383,158 @@ mod tests {
         }
     }
     #[hbb_common::tokio::test]
-    async fn route_quality_retry_drops_stale_sample() {
-        let mut fields = SpecialFields::default();
-        Hints(vec![Quality::summarize([1; 4], [Some(20); N], 5).unwrap()]).encode(&mut fields);
-        assert_eq!(Hints::read(&fields).0.len(), 1);
-        attach(&mut fields).await;
-        assert!(Hints::read(&fields).0.is_empty());
-    }
-    #[hbb_common::tokio::test]
-    async fn route_quality_retry_replaces_wire_field_then_clears_it() {
+    async fn route_quality_retry_shares_both_branches_then_clears_wire_fields() {
         use hbb_common::{protobuf::Message, rendezvous_proto::PunchHoleRequest};
-        let mut request = PunchHoleRequest::default();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let round = Round::default();
+        let mut preferred = PunchHoleRequest {
+            udp_port: 1234,
+            ..Default::default()
+        };
+        let mut fallback = PunchHoleRequest::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(hbb_common::tokio::sync::Notify::new());
+        let release = Arc::new(hbb_common::tokio::sync::Notify::new());
         let a = Quality::summarize([192, 0, 2, 1], [Some(10); N], 20).unwrap();
         let b = Quality::summarize(a.ip, [Some(65); N], 95).unwrap();
-        for sample in [Some(a), Some(b), None] {
-            attach_with(
-                &mut request.special_fields,
-                true,
-                || false,
-                || (1, vec!["192.0.2.1:21117".into()]),
-                |_| std::future::ready(sample),
-            )
-            .await;
-            let wire =
-                PunchHoleRequest::parse_from_bytes(&request.write_to_bytes().unwrap()).unwrap();
-            // A last-value lookup alone would hide accumulated copies on the wire.
-            let count = wire
-                .special_fields
-                .unknown_fields()
-                .iter()
-                .filter(|(id, _)| *id == 51021)
-                .count();
-            assert_eq!(count, usize::from(sample.is_some()));
-            assert_eq!(Hints::read(&wire.special_fields).0, sample.as_slice());
+        for (index, sample) in [Some(a), Some(b), None].into_iter().enumerate() {
+            let addresses = || Some(vec!["192.0.2.1:21117".into()]);
+            let count = calls.clone();
+            let notify = started.clone();
+            let finish = release.clone();
+            let measure = move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                notify.notify_one();
+                let finish = finish.clone();
+                async move {
+                    finish.notified().await;
+                    sample
+                }
+            };
+            // The sample starts before either branch finishes preparing its own request.
+            round.prepare(index + 1, addresses(), measure.clone());
+            started.notified().await;
+            hbb_common::tokio::join!(
+                round.attach_with(
+                    index + 1,
+                    &mut preferred.special_fields,
+                    addresses,
+                    measure.clone()
+                ),
+                round.attach_with(index + 1, &mut fallback.special_fields, addresses, measure),
+                async {
+                    release.notify_one();
+                },
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), index + 1);
+            assert_eq!((preferred.udp_port, fallback.udp_port), (1234, 0));
+            for request in [&preferred, &fallback] {
+                let wire =
+                    PunchHoleRequest::parse_from_bytes(&request.write_to_bytes().unwrap()).unwrap();
+                let count = wire
+                    .special_fields
+                    .unknown_fields()
+                    .iter()
+                    .filter(|(id, _)| *id == FIELD)
+                    .count();
+                assert_eq!(count, usize::from(sample.is_some()));
+                assert_eq!(Hints::read(&wire.special_fields).0, sample.as_slice());
+            }
         }
     }
 
     #[hbb_common::tokio::test]
-    async fn route_quality_proxy_or_expired_skips_probes_and_clears_hints() {
-        for proxy in [true, false] {
-            let mut fields = SpecialFields::default();
-            Hints(vec![Quality::summarize([1; 4], [Some(20); N], 5).unwrap()]).encode(&mut fields);
-            attach_with(
+    async fn route_quality_cancel_and_disabled_do_not_wait() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Cancelled(Arc<AtomicBool>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let round = Round::default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(hbb_common::tokio::sync::Notify::new());
+        let notify = started.clone();
+        let dropped = cancelled.clone();
+        let sample = round
+            .prepare(1, Some(vec!["192.0.2.1:21117".into()]), move |_| {
+                let guard = Cancelled(dropped.clone());
+                let notify = notify.clone();
+                async move {
+                    let _guard = guard;
+                    notify.notify_one();
+                    std::future::pending().await
+                }
+            })
+            .unwrap();
+        started.notified().await;
+        let mut fields = SpecialFields::default();
+        Hints(vec![Quality::summarize([1; 4], [Some(20); N], 5).unwrap()]).encode(&mut fields);
+        assert!(round
+            .attach_with(
+                2,
                 &mut fields,
-                true,
-                || proxy,
+                || None,
+                |_| async { panic!("disabled measurement must not start") }
+            )
+            .now_or_never()
+            .is_some());
+        assert!(fields.unknown_fields().get(FIELD).is_none());
+        assert!(sample.result.clone().await.0.is_empty());
+        assert!(cancelled.load(Ordering::SeqCst));
+        let checks = std::cell::Cell::new(0);
+        let round = Round::default();
+        let mut fields = SpecialFields::default();
+        round
+            .attach_with(
+                1,
+                &mut fields,
                 || {
-                    assert!(!proxy, "proxy transport must skip the directory");
-                    (1, vec![]) // Expired capabilities are returned as an empty list.
+                    checks.set(checks.get() + 1);
+                    (checks.get() == 1).then(|| vec!["192.0.2.1:21117".into()])
                 },
-                |_| async { panic!("unexpected probe") },
+                |_| async { Quality::summarize([192, 0, 2, 1], [Some(20); N], 5) },
             )
             .await;
+        assert!(fields.unknown_fields().get(FIELD).is_none());
+        let refreshed = Quality::summarize([192, 0, 2, 1], [Some(65); N], 95).unwrap();
+        round
+            .attach_with(
+                1,
+                &mut fields,
+                || Some(vec!["192.0.2.1:21117".into()]),
+                move |_| std::future::ready(Some(refreshed)),
+            )
+            .await;
+        assert_eq!(Hints::read(&fields).0, vec![refreshed]);
+    }
+
+    #[hbb_common::tokio::test]
+    async fn route_quality_proxy_or_expired_skips_probes_and_clears_hints() {
+        for (enabled, proxy) in [(false, false), (true, true), (true, false)] {
+            let round = Round::default();
+            let mut fields = SpecialFields::default();
+            Hints(vec![Quality::summarize([1; 4], [Some(20); N], 5).unwrap()]).encode(&mut fields);
+            let addresses = || {
+                eligible_with(
+                    enabled,
+                    || proxy,
+                    || {
+                        assert!(
+                            enabled && !proxy,
+                            "disabled transport must skip the directory"
+                        );
+                        (vec!["192.0.2.1:21117".into()], vec![])
+                    },
+                )
+            };
+            assert!(round
+                .attach_with(1, &mut fields, addresses, |_| async {
+                    panic!("unexpected probe")
+                })
+                .now_or_never()
+                .is_some());
             assert!(fields.unknown_fields().get(FIELD).is_none());
         }
     }
