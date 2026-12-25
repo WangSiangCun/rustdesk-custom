@@ -3668,7 +3668,7 @@ Future<bool> setServerConfig(
     }
   }
   // relay
-  if (config.relayServer.isNotEmpty && errMsgs != null) {
+  if (!isPoolDesk && config.relayServer.isNotEmpty && errMsgs != null) {
     errMsgs[1].value = translate(await bind.mainTestIfValidServer(
         server: config.relayServer, testWithProxy: true));
     if (errMsgs[1].isNotEmpty) {

@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/widgets/pool_relay_picker.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -76,7 +77,6 @@ void showServerSettingsWithValue(
   var isInProgress = false;
   final idCtrl = TextEditingController(text: serverConfig.idServer);
   final relayCtrl = TextEditingController(text: serverConfig.relayServer);
-  final nodes = {'': '自动选择', if (isPoolDesk) ...poolRelayNodes};
   final apiCtrl = TextEditingController(text: serverConfig.apiServer);
   final keyCtrl = TextEditingController(text: serverConfig.key);
 
@@ -168,23 +168,17 @@ void showServerSettingsWithValue(
                   if (isPoolDesk) ...[
                     ValueListenableBuilder<TextEditingValue>(
                       valueListenable: relayCtrl,
-                      builder: (_, value, __) => DropdownButton<String>(
-                        isExpanded: true,
+                      builder: (_, value, __) => PoolRelayPicker(
                         value: value.text,
-                        items: [
-                          for (final node in nodes.entries)
-                            DropdownMenuItem(value: node.key, child: Text(node.value)),
-                          if (!nodes.containsKey(value.text))
-                            DropdownMenuItem(value: value.text, enabled: false, child: const Text('原线路已下线，当前自动选择')),
-                        ],
-                        onChanged: isInProgress ? null : (node) {
-                          if (node == null) return;
+                        nodes: () => poolRelayNodes,
+                        enabled: !isInProgress,
+                        onSelect: (node) async {
                           relayServerMsg.value = '';
                           relayCtrl.text = node;
+                          return true;
                         },
                       ),
                     ),
-                    const Text('作为被控端时，每次新连接自动测速选中继。手动指定后固定使用该线路，已有连接不变。'),
                     if (relayServerMsg.value.isNotEmpty)
                       Text(relayServerMsg.value, style: TextStyle(color: Theme.of(context).colorScheme.error)),
                     const SizedBox(height: 8),

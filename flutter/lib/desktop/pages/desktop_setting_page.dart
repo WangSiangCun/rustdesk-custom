@@ -1,3 +1,4 @@
+import 'package:flutter_hbb/common/widgets/pool_relay_picker.dart';
 import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -1934,6 +1935,24 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (isPoolDesk && !hideServer && !isWeb) ...[
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: PoolRelayPicker(
+                    enabled: !locked && !isOptionFixed('relay-server'),
+                    immediate: true,
+                    nodes: () => poolRelayNodes,
+                    value: bind.mainGetOptionSync(key: 'relay-server'),
+                    onSelect: (address) async {
+                      await bind.mainSetOption(key: 'relay-server', value: address);
+                      final saved = await bind.mainGetOption(key: 'relay-server');
+                      if (mounted) setState(() {});
+                      return saved == address;
+                    },
+                  ),
+                ),
+                divider,
+              ],
               if (!hideServer)
                 listTile(
                   icon: Icons.dns_outlined,
