@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(windows)]
+#[path = "windows_cursor.rs"]
+pub(super) mod windows_cursor;
 use crate::common::SimpleCallOnReturn;
 #[cfg(target_os = "linux")]
 use crate::platform::linux::is_x11;
@@ -883,8 +886,13 @@ pub(super) fn update_sync_displays(all: &Vec<Display>) -> Vec<DisplayInfo> {
             }
         })
         .collect::<Vec<DisplayInfo>>();
-    SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
-    displays
+    #[cfg(windows)]
+    return windows_cursor::update_displays(displays);
+    #[cfg(not(windows))]
+    {
+        SYNC_DISPLAYS.lock().unwrap().check_changed(&displays);
+        displays
+    }
 }
 
 pub fn is_inited_msg() -> Option<Message> {
@@ -1049,7 +1057,19 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
     //     return Ok(displays);
     // }
 
-    let no_displays_v = no_displays(&displays);
+    let no_displays_v = no_displays(&displays)
+        || match crate::platform::windows::headless_display::needs_virtual_display() {
+            Ok(headless) => headless,
+            Err(error) => {
+                hbb_common::throttled_log!(
+                    std::time::Duration::from_secs(5),
+                    warn,
+                    "Cannot verify headless display topology: {}",
+                    error
+                );
+                false
+            }
+        };
     if no_displays_v {
         log::debug!("no displays, create virtual display");
         if let Err(e) = virtual_display_manager::plug_in_headless() {

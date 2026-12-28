@@ -758,6 +758,12 @@ fn run(vs: VideoService) -> ResultType<()> {
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
     let mut diagnostics = CaptureDiagnostics::default();
     let mut diagnostics_summary_at = Instant::now();
+    #[cfg(windows)]
+    let cursor_metadata = if last_portable_service_running {
+        None
+    } else {
+        display_service::windows_cursor::CursorMetadata::new(display_idx, vs.source)
+    };
 
     while sp.ok() {
         if diagnostics_summary_at.elapsed() >= Duration::from_secs(5) {
@@ -849,11 +855,19 @@ fn run(vs: VideoService) -> ResultType<()> {
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         diagnostics.capture_calls += 1;
+        #[cfg(windows)]
+        let cursor_embedded_in_frame = !c.is_gdi()
+            && !(c._capturer_privacy_mode_id > 0
+                && is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_WIN_MAG));
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
                     diagnostics.valid_capture_frames += 1;
+                    #[cfg(windows)]
+                    if let Some(cursor) = &cursor_metadata {
+                        cursor.sync(cursor_embedded_in_frame);
+                    }
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
                     if let Some(mut screenshot) = screenshot {
@@ -1512,6 +1526,9 @@ pub fn make_display_changed_msg(
         width: display.width,
         height: display.height,
         cursor_embedded: match source {
+            #[cfg(windows)]
+            VideoSource::Monitor => display.cursor_embedded,
+            #[cfg(not(windows))]
             VideoSource::Monitor => display_service::capture_cursor_embedded(),
             VideoSource::Camera => false,
         },
