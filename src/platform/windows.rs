@@ -99,6 +99,7 @@ use windows_service::{
 };
 use winreg::{enums::*, RegKey};
 
+pub(crate) mod headless_display;
 mod acl;
 pub(crate) mod installer_files;
 mod installer_handoff;
