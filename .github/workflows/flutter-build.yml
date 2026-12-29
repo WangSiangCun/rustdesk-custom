@@ -75,7 +75,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
-  VERSION: "1.5.29"
+  VERSION: "1.5.30"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
   ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
@@ -97,16 +97,20 @@ jobs:
       contents: read
     steps:
       - name: Checkout source code
-        if: ${{ inputs.publish-update-metadata }}
+        if: ${{ inputs.publish-update-metadata || inputs.poolai-candidate }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
 
       - name: Install Python
-        if: ${{ inputs.publish-update-metadata }}
+        if: ${{ inputs.publish-update-metadata || inputs.poolai-candidate }}
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
+
+      - name: Validate PoolAIDesk candidate metadata and native runner
+        if: ${{ inputs.poolai-candidate }}
+        run: python3 -B -m unittest discover -s .github/scripts -p test_poolai_candidate.py -v
 
       - name: Install Python dependencies
         if: ${{ inputs.publish-update-metadata }}
@@ -1056,7 +1060,7 @@ jobs:
     permissions:
       contents: read
     name: ${{ matrix.job.target }}
-    runs-on: ${{ inputs.poolai-candidate && 'macos-15' || matrix.job.os }}
+    runs-on: ${{ matrix.job.os }}
     concurrency:
       group: ${{ inputs.poolai-candidate && format('poolaidesk-apple-{0}-{1}', github.ref, matrix.job.target) || format('apple-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.job.target) }}
       cancel-in-progress: false

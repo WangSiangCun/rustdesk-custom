@@ -9,6 +9,18 @@ import poolai_candidate as candidate
 
 
 class CandidateMetadataTest(unittest.TestCase):
+    def test_macos_candidate_uses_native_matrix_runner(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/flutter-build.yml").read_text(encoding="utf8")
+        block = re.search(r"^  build-for-macOS:\n(.*?)(?=^  \S|\Z)", workflow, re.M | re.S).group(1)
+        runner = re.search(r"^    runs-on: (.+)$", block, re.M).group(1)
+        self.assertEqual(runner, "${{ matrix.job.os }}",
+                         "Candidate releases must use the native matrix runner, not the exhausted macOS 15 override")
+        matrix = block.split("    steps:\n", 1)[0]
+        self.assertIn("target: aarch64-apple-darwin,", matrix)
+        self.assertIn("os: macos-26,", matrix)
+        self.assertIn("arch: aarch64,", matrix)
+
     def test_notes_are_checked_with_full_candidate_before_tag_or_dispatch(self):
         root = Path(__file__).resolve().parents[2]
         files = ["Cargo.toml", "Cargo.lock", "libs/portable/Cargo.toml",
