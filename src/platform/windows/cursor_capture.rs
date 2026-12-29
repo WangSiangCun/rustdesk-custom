@@ -7,12 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{factory, IUnknown, Interface},
-    Foundation::{Metadata::ApiInformation, TypedEventHandler},
+    core::{factory, IUnknown, Interface, Type, HSTRING},
+    Foundation::{
+        Metadata::{ApiInformation, IApiInformationStatics},
+        TypedEventHandler,
+    },
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
-            GraphicsCaptureSession,
+            GraphicsCaptureSession, IDirect3D11CaptureFramePoolStatics2,
+            IGraphicsCaptureSessionStatics,
         },
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
@@ -254,20 +258,7 @@ impl Capture {
     fn new(display: &Display) -> io::Result<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(win_error)?;
         let apartment = Apartment(PhantomData);
-        // UniversalApiContract 10 and cursor capture control first ship in Windows 10 2004.
-        if !ApiInformation::IsApiContractPresentByMajor(
-            &"Windows.Foundation.UniversalApiContract".into(),
-            10,
-        )
-        .map_err(win_error)?
-            || !ApiInformation::IsPropertyPresent(
-                &"Windows.Graphics.Capture.GraphicsCaptureSession".into(),
-                &"IsCursorCaptureEnabled".into(),
-            )
-            .map_err(win_error)?
-            || !GraphicsCaptureSession::IsSupported().map_err(win_error)?
-            || !on_default_input_desktop()?
-        {
+        if !cursor_capture_supported().map_err(win_error)? || !on_default_input_desktop()? {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
                 "Cursor-free WGC requires Windows 10 2004 and the default input desktop",
@@ -340,13 +331,23 @@ impl Capture {
                 "WGC monitor size changed during creation",
             ));
         }
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &runtime_device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
-            size,
-        )
+        let pool_factory =
+            factory::<Direct3D11CaptureFramePool, IDirect3D11CaptureFramePoolStatics2>()
+                .map_err(win_error)?;
+        let mut raw_pool = std::ptr::null_mut();
+        unsafe {
+            (pool_factory.vtable().CreateFreeThreaded)(
+                pool_factory.as_raw(),
+                runtime_device.as_raw(),
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+                &mut raw_pool,
+            )
+            .ok()
+        }
         .map_err(win_error)?;
+        let pool = unsafe { Direct3D11CaptureFramePool::from_abi(raw_pool) }.map_err(win_error)?;
         let mut resources = CaptureResources {
             pool,
             session: None,
@@ -554,6 +555,46 @@ impl Capture {
     }
 }
 
+// Generated static methods cache factories beyond the lifetime of Capture's WinRT apartment.
+// Keep these factories scoped so refreshing capture cannot reuse a disconnected factory.
+fn cursor_capture_supported() -> windows::core::Result<bool> {
+    let metadata = factory::<ApiInformation, IApiInformationStatics>()?;
+    let contract_name = HSTRING::from("Windows.Foundation.UniversalApiContract");
+    let type_name = HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureSession");
+    let property_name = HSTRING::from("IsCursorCaptureEnabled");
+    let mut present = false;
+    // UniversalApiContract 10 and cursor control first ship in Windows 10 2004.
+    unsafe {
+        (metadata.vtable().IsApiContractPresentByMajor)(
+            metadata.as_raw(),
+            std::mem::transmute_copy(&contract_name),
+            10,
+            &mut present,
+        )
+        .ok()?;
+    }
+    if !present {
+        return Ok(false);
+    }
+    unsafe {
+        (metadata.vtable().IsPropertyPresent)(
+            metadata.as_raw(),
+            std::mem::transmute_copy(&type_name),
+            std::mem::transmute_copy(&property_name),
+            &mut present,
+        )
+        .ok()?;
+    }
+    if !present {
+        return Ok(false);
+    }
+    let session = factory::<GraphicsCaptureSession, IGraphicsCaptureSessionStatics>()?;
+    unsafe {
+        (session.vtable().IsSupported)(session.as_raw(), &mut present).ok()?;
+    }
+    Ok(present)
+}
+
 fn signal_frame(sender: &SyncSender<()>) -> windows::core::Result<()> {
     match sender.try_send(()) {
         Ok(()) | Err(TrySendError::Full(())) => Ok(()),
@@ -636,4 +677,43 @@ fn on_default_input_desktop() -> io::Result<bool> {
 
 fn win_error(error: windows::core::Error) -> io::Error {
     io::Error::new(ErrorKind::Other, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_after_winrt_teardown() {
+        const CHILD: &str = "POOLAIDESK_WGC_LIFETIME_TEST_CHILD";
+        const COMPLETE: &str = "CURSOR_CAPTURE_LIFETIME_COMPLETE iterations=3 frames=0";
+        if std::env::var_os(CHILD).is_some() {
+            for _ in 0..3 {
+                unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.expect("initialize test apartment");
+                let _apartment = Apartment(PhantomData);
+                cursor_capture_supported()
+                    .expect("execute WGC support queries across apartment teardown");
+            }
+            println!("{COMPLETE}");
+            return;
+        }
+        let result = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "platform::windows::cursor_capture::tests::refresh_after_winrt_teardown",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run isolated WinRT lifetime regression");
+        assert!(
+            result.status.success(),
+            "WinRT refresh child status={} stdout={} stderr={}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains(COMPLETE));
+    }
 }
