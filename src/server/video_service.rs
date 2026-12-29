@@ -356,6 +356,13 @@ fn create_capturer(
         None => {
             #[cfg(windows)]
             {
+                if let Some(c) = crate::platform::windows::cursor_capture::try_create(
+                    &display,
+                    privacy_mode_id,
+                    _portable_service_running,
+                ) {
+                    return Ok(c);
+                }
                 log::debug!("Create capturer dxgi|gdi");
                 return crate::portable_service::client::create_capturer(
                     _current,
@@ -856,9 +863,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         diagnostics.capture_calls += 1;
         #[cfg(windows)]
-        let cursor_embedded_in_frame = !c.is_gdi()
-            && !(c._capturer_privacy_mode_id > 0
-                && is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_WIN_MAG));
+        let cursor_embedded_in_frame = c.cursor_embedded().unwrap_or_else(|| {
+            !c.is_gdi()
+                && !(c._capturer_privacy_mode_id > 0
+                    && is_current_privacy_mode_impl(PRIVACY_MODE_IMPL_WIN_MAG))
+        });
         let res = match c.frame(spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;

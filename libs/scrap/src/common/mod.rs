@@ -135,6 +135,11 @@ pub trait TraitCapturer {
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
 
     #[cfg(windows)]
+    fn cursor_embedded(&self) -> Option<bool> {
+        None
+    }
+
+    #[cfg(windows)]
     fn is_gdi(&self) -> bool;
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;

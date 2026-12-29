@@ -2566,7 +2566,6 @@ pub fn load_custom_client() {
                 (keys::OPTION_ENABLE_TERMINAL, "N"),
                 (keys::OPTION_ENABLE_TUNNEL, "N"),
                 (keys::OPTION_ENABLE_FILE_TRANSFER, "N"),
-                (keys::OPTION_ENABLE_CLIPBOARD, "N"),
                 (keys::OPTION_ENABLE_CAMERA, "N"),
                 (keys::OPTION_ENABLE_REMOTE_RESTART, "N"),
                 (keys::OPTION_ENABLE_REMOTE_PRINTER, "N"),
@@ -3178,6 +3177,68 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn customer_clipboard_default_and_local_choice() {
+        if option_env!("POOLAI_CUSTOMER_BUILD") != Some("1") {
+            return;
+        }
+        // Loading a custom client changes global settings: isolate it from parallel tests.
+        const CHILD: &str = "POOLAI_CLIPBOARD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir =
+                std::env::temp_dir().join(format!("poolai-clipboard-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "common::tests::customer_clipboard_default_and_local_choice",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("APPDATA", &dir)
+                .env("LOCALAPPDATA", &dir)
+                .env("HOME", &dir)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let key = keys::OPTION_ENABLE_CLIPBOARD;
+        load_custom_client();
+        assert!(
+            crate::server::Connection::is_permission_enabled_locally(key),
+            "text clipboard must use the upstream enabled default"
+        );
+        assert!(!crate::ui_interface::is_option_fixed(key));
+        assert_eq!(Config::get_option(keys::OPTION_ACCESS_MODE), "");
+        assert!(!crate::server::Connection::is_permission_enabled_locally(
+            keys::OPTION_ENABLE_FILE_TRANSFER
+        ));
+        Config::set_option(key.to_owned(), "N".to_owned());
+        load_custom_client();
+        assert_eq!(Config::get_option(key), "N");
+        assert!(!crate::server::Connection::is_permission_enabled_locally(
+            key
+        ));
+        Config::set_option(key.to_owned(), String::new());
+        assert!(crate::server::Connection::is_permission_enabled_locally(
+            key
+        ));
+        Config::set_option(key.to_owned(), "Y".to_owned());
+        assert!(crate::server::Connection::is_permission_enabled_locally(
+            key
+        ));
+    }
 
     #[test]
     fn poolai_relay_setting_defaults_to_auto_and_is_editable() {
