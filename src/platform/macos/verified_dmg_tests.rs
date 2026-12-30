@@ -13,6 +13,10 @@ use std::{
 
 const TEST_DMG_MARKER: &[u8] = b"verified DMG";
 
+// Image creation and attachment share macOS disk-image services. Keep the
+// whole fixture lifetime exclusive, including guard drop and unmount checks.
+static DMG_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn create_test_dmg(test_dir: &Path) -> PathBuf {
     let source_dir = test_dir.join("source");
     let app_dir = source_dir
@@ -59,6 +63,7 @@ fn extract_verified_dmg(verified_dmg: &VerifiedDmg, target_dir: &str) -> ResultT
 
 #[test]
 fn verified_dmg_extracts_from_named_copy() {
+    let _fixture = DMG_FIXTURE.lock().unwrap();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-extract-test-{}-{}",
         std::process::id(),
@@ -87,6 +92,7 @@ fn verified_dmg_extracts_from_named_copy() {
 
 #[test]
 fn verified_dmg_guard_ejects_on_drop() {
+    let _fixture = DMG_FIXTURE.lock().unwrap();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-eject-test-{}-{}",
         std::process::id(),
@@ -115,6 +121,7 @@ fn verified_dmg_guard_ejects_on_drop() {
 
 #[test]
 fn verified_dmg_rejects_replaced_path() {
+    let _fixture = DMG_FIXTURE.lock().unwrap();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-replacement-test-{}-{}",
         std::process::id(),
@@ -139,6 +146,7 @@ fn verified_dmg_rejects_replaced_path() {
 
 #[test]
 fn verified_dmg_rejects_in_place_mutation() {
+    let _fixture = DMG_FIXTURE.lock().unwrap();
     let test_dir = std::env::temp_dir().join(format!(
         "rustdesk-verified-dmg-mutation-test-{}-{}",
         std::process::id(),
