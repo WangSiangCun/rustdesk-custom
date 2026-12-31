@@ -879,6 +879,20 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
                 actionId: shortcuts[mode],
                 onChanged: (value) async {
                   if (value == null) return;
+                  if (isDesktop && ffi.connType == ConnType.defaultConn) {
+                    if (mode == StreamProfile.custom) {
+                      await streamControlsDialog(ffi);
+                    } else {
+                      final more = highRate &&
+                          versionCmp(ffi.ffiModel.pi.version, '1.2.2') >= 0;
+                      await applyStreamValues(
+                          ffi,
+                          streamValues(mode.quality, mode.name, null, null,
+                              maxFps: highRate ? 120 : 30,
+                              maxBitrate: more ? 2000 : 100));
+                    }
+                    return;
+                  }
                   await bind.sessionPeerOption(
                       sessionId: sid, name: streamProfileKey, value: mode.name);
                   await bind.sessionSetImageQuality(
@@ -1405,6 +1419,28 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
   final sessionId = ffi.sessionId;
   final isDefaultConn = ffi.connType == ConnType.defaultConn;
   List<TToggleMenu> v = [];
+
+  if (isPoolDesk && isMacOS && isDefaultConn && ffiModel.keyboard &&
+      pi.platform == kPeerPlatformWindows) {
+    const option = 'disable-mac-copy-paste-keys';
+    final swapped = bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: 'allow_swap_key');
+    final enabled = !bind.sessionGetToggleOptionSync(
+        sessionId: sessionId, arg: option);
+    v.add(TToggleMenu(
+      value: swapped || enabled,
+      onChanged: ffiModel.viewOnly || swapped
+          ? null
+          : (value) {
+              if (value != null && value != enabled) {
+                bind.sessionToggleOption(sessionId: sessionId, value: option);
+              }
+            },
+      child: Text(translate(swapped
+          ? 'Cmd+C/V as Ctrl+C/V (Control-Command swap on)'
+          : 'Cmd+C/V as Ctrl+C/V')),
+    ));
+  }
 
   // swap key
   if (ffiModel.keyboard &&

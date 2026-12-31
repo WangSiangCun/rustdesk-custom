@@ -484,7 +484,35 @@ pub fn try_dispatch(
     peer: impl FnOnce() -> String,
     send: impl Fn(&base::message_proto::KeyEvent),
 ) -> bool {
-    use rdev::EventType;
+    dispatch_inner(session_id, event, keyboard_mode, peer, send, |sid| {
+        if !cfg!(target_os = "macos") || crate::get_builtin_option("poolai-product-name") != "PoolAIDesk" {
+            return false;
+        }
+        crate::flutter::sessions::get_session_by_session_id(sid).is_some_and(|session| {
+            let keyboard = *session.server_keyboard_enabled.read().unwrap();
+            let lc = session.lc.read().unwrap();
+            keyboard && lc.conn_type == hbb_common::rendezvous_proto::ConnType::DEFAULT_CONN
+                && command_mapping_enabled(|option| lc.get_toggle_option(option))
+        })
+    })
+}
+
+#[cfg(feature = "flutter")]
+fn command_mapping_enabled(option: impl Fn(&str) -> bool) -> bool {
+    // The global swap already sends Command as Ctrl. Never swap it twice.
+    !option("view-only") && !option("allow_swap_key") && !option("disable-mac-copy-paste-keys")
+}
+
+#[cfg(feature = "flutter")]
+fn dispatch_inner(
+    session_id: Option<&hbb_common::SessionID>,
+    event: &rdev::Event,
+    keyboard_mode: &str,
+    peer: impl FnOnce() -> String,
+    send: impl Fn(&base::message_proto::KeyEvent),
+    map_command: impl FnOnce(&hbb_common::SessionID) -> bool,
+) -> bool {
+    use rdev::{EventType, Key};
     let resolved;
     let sid = match session_id {
         Some(id) => id,
@@ -521,11 +549,41 @@ pub fn try_dispatch(
     }
     // A forwarded press keeps ownership through repeats. Adding modifiers
     // while it is held must not consume the key-up owed to the remote.
-    let action_id = match event.event_type {
-        EventType::KeyPress(key) if super::TO_RELEASE.lock().unwrap().contains_key(&key) => None,
-        _ => match_event(event),
-    };
+    let forwarded = matches!(event.event_type, EventType::KeyPress(key)
+        if super::TO_RELEASE.lock().unwrap().contains_key(&key));
+    let action_id = if forwarded { None } else { match_event(event) };
     let Some(action_id) = action_id else {
+        // User-defined local shortcuts have priority. Both native grab and
+        // Flutter's desktop keyboard path reach this point before encoding.
+        if let EventType::KeyPress(key @ (Key::KeyC | Key::KeyV)) = event.event_type {
+            if !forwarded
+                && super::client::get_modifiers_state(false, false, false, false)
+                    == (false, false, false, true)
+                && map_command(sid)
+            {
+                let platform = peer();
+                if platform == "windows" {
+                    // Mask a bare Win release to avoid opening Start. Until another
+                    // ordinary key needs Command, it stays released on Windows.
+                    if !RELEASED_MODIFIERS.lock().unwrap().contains_key(sid) {
+                        release_remote_keys(sid, keyboard_mode, &platform, &send);
+                    }
+                    send_windows_menu_ctrl(true, false, &send);
+                    let mut letter = base::message_proto::KeyEvent::new();
+                    letter.mode = base::message_proto::KeyboardMode::Map.into();
+                    letter.set_chr(if key == Key::KeyC { 0x2e } else { 0x2f });
+                    for down in [true, false] {
+                        letter.down = down;
+                        send(&letter);
+                    }
+                    send_windows_menu_ctrl(false, false, &send);
+                    FIRED_KEYS.lock().unwrap().insert(key);
+                    return true;
+                }
+                restore_remote_modifiers(sid, event, keyboard_mode, || platform, &send);
+                return false;
+            }
+        }
         restore_remote_modifiers(sid, event, keyboard_mode, peer, &send);
         return false;
     };
@@ -1321,6 +1379,86 @@ mod tests {
             _ => panic!("unexpected shortcut output: {event:?}"),
         };
         (key, event.down)
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn mac_clipboard_defaults_on_but_respects_peer_options() {
+        assert!(command_mapping_enabled(|_| false));
+        for flag in ["view-only", "allow_swap_key", "disable-mac-copy-paste-keys"] {
+            assert!(!command_mapping_enabled(|key| key == flag));
+        }
+        // Clipboard synchronization is independent of remote keyboard input.
+        assert!(command_mapping_enabled(|key| key == "disable-clipboard"));
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn mac_clipboard_chords_send_balanced_windows_scancodes() {
+        use base::message_proto::KeyboardMode;
+        use rdev::Key::*;
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for cmd in [MetaLeft, MetaRight] {
+            reset_fired_keys();
+            clear_session_state(&SID_A);
+            let sent = std::cell::RefCell::new(Vec::new());
+            let send = |e: &base::message_proto::KeyEvent| {
+                assert_eq!(e.mode.enum_value().unwrap(), KeyboardMode::Map);
+                sent.borrow_mut().push((rdev::win_key_from_scancode(e.chr()), e.down));
+            };
+            let handle = |event: &rdev::Event| {
+                if !dispatch_inner(Some(&SID_A), event, "map", || "windows".into(), &send, |_| true) {
+                    for e in super::super::event_to_key_events("windows".into(), event, KeyboardMode::Map, Some(0)) {
+                        send(&e);
+                    }
+                }
+            };
+            handle(&make_press(cmd));
+            for key in [KeyC, KeyV] {
+                handle(&make_press(key));
+                handle(&make_press(key)); // repeat must not paste twice
+                handle(&make_release(key));
+            }
+            handle(&make_press(KeyA)); // held Command is restored for unrelated shortcuts
+            handle(&make_release(KeyA));
+            handle(&make_release(cmd));
+            assert_eq!(*sent.borrow(), vec![
+                (cmd, true), (ControlLeft, true), (cmd, false), (ControlLeft, false),
+                (ControlLeft, true), (KeyC, true), (KeyC, false), (ControlLeft, false),
+                (ControlLeft, true), (KeyV, true), (KeyV, false), (ControlLeft, false),
+                (cmd, true), (KeyA, true), (KeyA, false), (cmd, false),
+            ]);
+            assert!(fired_keys().is_empty());
+            assert!(!RELEASED_MODIFIERS.lock().unwrap().contains_key(&SID_A));
+        }
+    }
+
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn mac_clipboard_disabled_or_unrelated_keys_pass_through() {
+        use base::message_proto::KeyboardMode;
+        use rdev::Key::*;
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_fired_keys();
+        for (peer, enabled, modifier, letter) in [
+            ("windows", false, MetaLeft, KeyV), ("linux", true, MetaLeft, KeyC),
+            ("windows", true, ControlLeft, KeyC), ("windows", true, MetaLeft, KeyX),
+            ("windows", true, ShiftLeft, KeyV),
+        ] {
+            for event in [make_press(modifier), make_press(letter), make_release(letter), make_release(modifier)] {
+                assert!(!dispatch_inner(Some(&SID_A), &event, "map", || peer.into(),
+                    |_| panic!("unexpected synthetic key"), |_| enabled));
+                super::super::event_to_key_events(peer.into(), &event, KeyboardMode::Map, Some(0));
+            }
+        }
+        for extra in [ShiftLeft, ControlRight, Alt] {
+            for event in [make_press(MetaLeft), make_press(extra), make_press(KeyV),
+                          make_release(KeyV), make_release(extra), make_release(MetaLeft)] {
+                assert!(!dispatch_inner(Some(&SID_A), &event, "map", || "windows".into(),
+                    |_| panic!("extra modifiers should pass through"), |_| true));
+                super::super::event_to_key_events("windows".into(), &event, KeyboardMode::Map, Some(0));
+            }
+        }
     }
 
     #[cfg(feature = "flutter")]

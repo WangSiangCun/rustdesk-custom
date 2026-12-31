@@ -2,16 +2,33 @@ import 'dart:convert';
 
 const streamProfileKey = 'poolai-stream-profile';
 
+typedef StreamValues = ({int fps, int bitrate});
+
+StreamValues streamValues(String quality, String saved, int? fps, int? bitrate,
+    {int maxFps = 120, int maxBitrate = 2000}) {
+  if (quality != 'custom' && quality.isNotEmpty) {
+    final mode = StreamProfile.restore(quality, saved, maxFps == 120);
+    return (fps: maxFps, bitrate: mode.bitrate.clamp(10, maxBitrate).toInt());
+  }
+  return (
+    fps: fps != null && fps >= 5 && fps <= maxFps ? fps : maxFps,
+    bitrate: bitrate != null && bitrate >= 10 && bitrate <= maxBitrate
+        ? bitrate
+        : maxBitrate,
+  );
+}
+
 // Keep the wire quality compatible with peers without performance profiles.
 enum StreamProfile {
-  smart('balanced', 'Smart mode'),
-  smooth('low', 'Smooth mode'),
-  ultra('low', 'Ultra smooth'),
-  detail('best', 'Quality first'),
-  weak('low', 'Weak network'),
-  custom('custom', 'Custom');
+  smart('balanced', 'Smart mode', 100),
+  smooth('low', 'Smooth mode', 50),
+  ultra('low', 'Ultra smooth', 30),
+  detail('best', 'Quality first', 2000),
+  weak('low', 'Weak network', 10),
+  custom('custom', 'Custom', 2000);
 
-  const StreamProfile(this.quality, this.label);
+  const StreamProfile(this.quality, this.label, this.bitrate);
+  final int bitrate;
   final String quality;
   final String label;
 

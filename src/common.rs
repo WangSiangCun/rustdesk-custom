@@ -2553,7 +2553,16 @@ pub fn load_custom_client() {
         config::DEFAULT_DISPLAY_SETTINGS
             .write()
             .unwrap()
-            .insert(keys::OPTION_VIEW_STYLE.to_owned(), "adaptive".to_owned());
+            .extend(
+                [
+                    (keys::OPTION_VIEW_STYLE, "adaptive"),
+                    (keys::OPTION_IMAGE_QUALITY, "custom"),
+                    (keys::OPTION_CUSTOM_FPS, "120"),
+                    (keys::OPTION_CUSTOM_IMAGE_QUALITY, "2000"),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+            );
         let _ = crate::relay_directory::nodes();
         load_poolai_relay_settings();
         config::OVERWRITE_SETTINGS.write().unwrap().extend(

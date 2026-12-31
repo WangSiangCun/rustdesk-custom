@@ -471,9 +471,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             let displays = self.video_threads.iter().map(|(idx, t)| {
                                 (*idx, (t.video_queue.read().unwrap().len(), t.decode_us.swap(0, Ordering::Relaxed)))
                             }).collect::<HashMap<_,_>>();
-                            let limit = self.last_auto_fps.or_else(|| {
-                                *self.handler.lc.read().unwrap().custom_fps.lock().unwrap()
-                            });
+                            // The requested ceiling is not the adaptive decoder target.
+                            let limit = *self.handler.lc.read().unwrap().custom_fps.lock().unwrap();
                             let stream_stats = Some(serde_json::json!({
                                 "displays": displays, "limit": limit,
                                 "direct": direct, "transport": stream_type,

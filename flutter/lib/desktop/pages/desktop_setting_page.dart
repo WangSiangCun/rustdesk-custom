@@ -1,4 +1,6 @@
 import 'package:flutter_hbb/common/widgets/pool_relay_picker.dart';
+import 'package:flutter_hbb/common/widgets/stream_controls.dart';
+import 'package:flutter_hbb/models/stream_profile.dart';
 import 'package:flutter_hbb/common/widgets/poolai_desk_account.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -2050,6 +2052,8 @@ class _Display extends StatefulWidget {
 }
 
 class _DisplayState extends State<_Display> {
+  Future<void> _defaultWrites = Future<void>.value();
+
   @override
   Widget build(BuildContext context) {
     final scrollController = ScrollController();
@@ -2143,6 +2147,33 @@ class _DisplayState extends State<_Display> {
 
     final isOptFixed = isOptionFixed(kOptionImageQuality);
     final groupValue = bind.mainGetUserDefaultOption(key: kOptionImageQuality);
+    if (isPoolDesk &&
+        !isOptFixed &&
+        !isOptionFixed('custom-fps') &&
+        !isOptionFixed('custom_image_quality')) {
+      int? read(String key) =>
+          double.tryParse(bind.mainGetUserDefaultOption(key: key))?.toInt();
+      return _Card(title: 'Default Image Quality', children: [
+        StreamControls(
+          initial: streamValues(
+              groupValue, '', read('custom-fps'), read('custom_image_quality')),
+          label: (key) => translate(key),
+          onCommit: (values) {
+            _defaultWrites = _defaultWrites.then((_) async {
+              await bind.mainSetUserDefaultOption(
+                  key: 'custom-fps', value: values.fps.toString());
+              await bind.mainSetUserDefaultOption(
+                  key: 'custom_image_quality',
+                  value: values.bitrate.toString());
+              await bind.mainSetUserDefaultOption(
+                  key: kOptionImageQuality, value: kRemoteImageQualityCustom);
+            }).catchError((Object error) {
+              debugPrint('Saving default stream settings failed: $error');
+            });
+          },
+        ),
+      ]);
+    }
     return _Card(title: 'Default Image Quality', children: [
       _Radio(context,
           value: kRemoteImageQualityBest,

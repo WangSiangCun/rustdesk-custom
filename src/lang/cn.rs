@@ -868,5 +868,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Interpolation bypass: frame queue delay", "新帧等待超时，暂不插帧"),
         ("Interpolation bypass: display or size changed", "显示器或尺寸变化，暂不插帧"),
         ("Interpolation requires texture rendering and a single-display, single-window session. It buffers half a source frame. Timing gaps are bypassed; processing overload stops it.", "请先开启纹理渲染，并使用单显示器、单窗口会话。插帧增加半个源帧间隔的缓冲；到帧时序不适用时暂时跳过，恢复后自动继续；处理超时则停止。"),
+        ("Cmd+C/V as Ctrl+C/V", "复制粘贴：⌘C / ⌘V → Ctrl+C / Ctrl+V"),
+        ("Cmd+C/V as Ctrl+C/V (Control-Command swap on)", "复制粘贴：已由 Control 与 Command 互换接管"),
+        ("Frame rate and bitrate", "帧率与码率"),
     ].iter().cloned().collect();
 }

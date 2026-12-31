@@ -866,5 +866,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Interpolation bypass: frame queue delay", ""),
         ("Interpolation bypass: display or size changed", ""),
         ("Interpolation requires texture rendering and a single-display, single-window session. It buffers half a source frame. Timing gaps are bypassed; processing overload stops it.", ""),
+        ("Cmd+C/V as Ctrl+C/V", ""),
+        ("Cmd+C/V as Ctrl+C/V (Control-Command swap on)", ""),
+        ("Frame rate and bitrate", ""),
    ].iter().cloned().collect();
 }

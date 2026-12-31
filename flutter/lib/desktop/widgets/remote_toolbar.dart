@@ -846,6 +846,18 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         state: widget.state,
         setFullscreen: _setFullscreen,
       ));
+      if (isPoolDesk && widget.ffi.connType == ConnType.defaultConn) {
+        toolbarItems.add(_IconMenuButton(
+          icon: const SizedBox.square(
+            dimension: _ToolbarTheme.buttonSize,
+            child: Icon(Icons.tune_rounded, color: Colors.white, size: 24),
+          ),
+          tooltip: 'Frame rate and bitrate',
+          color: _ToolbarTheme.blueColor,
+          hoverColor: _ToolbarTheme.hoverBlueColor,
+          onPressed: () => streamControlsDialog(widget.ffi),
+        ));
+      }
     }
     // Do not show keyboard for camera connection type.
     if (widget.ffi.connType == ConnType.defaultConn &&
@@ -1769,7 +1781,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         _screenAdjustor.adjustWindow(context),
         viewStyle(customPercent: _customPercent),
         scrollStyle(state, colorScheme),
-        imageQuality(),
+        if (!isPoolDesk || ffi.connType != ConnType.defaultConn) imageQuality(),
         codec(),
         if (ffi.connType == ConnType.defaultConn)
           _ResolutionsMenu(

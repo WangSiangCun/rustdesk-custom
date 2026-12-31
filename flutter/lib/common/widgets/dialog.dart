@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter_hbb/common/widgets/stream_controls.dart';
+import 'package:flutter_hbb/models/stream_profile.dart';
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
@@ -1835,6 +1837,57 @@ void showConfirmSwitchSidesDialog(
       onCancel: close,
     );
   });
+}
+
+// Keep the two existing native writes in order, including rapid preset changes.
+final _streamWrites = Expando<Future<void>>();
+
+Future<void> applyStreamValues(FFI ffi, StreamValues values) {
+  final sid = ffi.sessionId;
+  final next = (_streamWrites[ffi] ?? Future<void>.value()).then((_) async {
+    // Setting the bitrate also switches the native peer config to custom.
+    await bind.sessionSetCustomImageQuality(
+        sessionId: sid, value: values.bitrate);
+    await bind.sessionSetCustomFps(sessionId: sid, fps: values.fps);
+  });
+  _streamWrites[ffi] = next.catchError((Object error) {
+    debugPrint('Stream settings failed: $error');
+  });
+  return _streamWrites[ffi]!;
+}
+
+Future<void> streamControlsDialog(FFI ffi) async {
+  final sid = ffi.sessionId;
+  await _streamWrites[ffi];
+  final restricted =
+      ffi.ffiModel.direct != true && await bind.mainIsUsingPublicServer();
+  final version = ffi.ffiModel.pi.version;
+  final maxFps = restricted || versionCmp(version, '1.2.0') < 0 ? 30 : 120;
+  final maxBitrate =
+      restricted || versionCmp(version, '1.2.2') < 0 ? 100 : 2000;
+  final quality = await bind.sessionGetImageQuality(sessionId: sid);
+  final saved =
+      await bind.sessionGetPeerOption(sessionId: sid, name: streamProfileKey);
+  final fps = await bind.sessionGetOption(sessionId: sid, arg: 'custom-fps');
+  final bitrate = await bind.sessionGetCustomImageQuality(sessionId: sid);
+  if (quality == null || ffi.sessionId != sid) return;
+  final values = streamValues(quality, saved, int.tryParse(fps ?? ''),
+      bitrate == null || bitrate.isEmpty ? null : bitrate.first,
+      maxFps: maxFps, maxBitrate: maxBitrate);
+  ffi.dialogManager.show((setState, close, context) => CustomAlertDialog(
+        title: Text(translate('Frame rate and bitrate')),
+        content: SizedBox(
+            width: 380,
+            child: StreamControls(
+              initial: values,
+              maxFps: maxFps,
+              maxBitrate: maxBitrate,
+              label: (key) => translate(key),
+              onCommit: (next) => applyStreamValues(ffi, next),
+            )),
+        actions: [dialogButton('Close', onPressed: close)],
+        onCancel: close,
+      ));
 }
 
 customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {

@@ -3113,7 +3113,23 @@ impl LoginConfigHandler {
     /// Load [`PeerConfig`].
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
-        PeerConfig::load(&self.id)
+        let mut config = PeerConfig::load(&self.id);
+        if cfg!(feature = "flutter")
+            && self.conn_type == ConnType::DEFAULT_CONN
+            && get_builtin_option("poolai-product-name") == "PoolAIDesk"
+            && crate::stream_tuning::inherits_stream_defaults(
+                &config.image_quality,
+                config.options.get("poolai-stream-profile").map(String::as_str),
+            )
+        {
+            let defaults = PeerConfig::default();
+            config.image_quality = defaults.image_quality;
+            config.custom_image_quality = defaults.custom_image_quality;
+            if let Some(fps) = defaults.options.get("custom-fps") {
+                config.options.insert("custom-fps".to_owned(), fps.clone());
+            }
+        }
+        config
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3419,13 +3435,11 @@ impl LoginConfigHandler {
         &mut self.config
     }
 
-    pub(crate) fn stream_fps(&self, quality: &str) -> usize {
+    pub(crate) fn stream_fps(&self) -> usize {
         if !cfg!(feature = "flutter") || get_builtin_option("poolai-product-name") != "PoolAIDesk" {
             return 30;
         }
         crate::stream_tuning::profile_fps(
-            quality,
-            &self.get_option("poolai-stream-profile"),
             (self.version == 0 || self.version >= get_version_number("1.2.0"))
                 && (!crate::using_public_server() || self.direct == Some(true)),
         )
@@ -3470,20 +3484,32 @@ impl LoginConfigHandler {
             };
             msg.custom_image_quality = quality << 8;
             #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let mut custom_fps = custom_fps.parse().unwrap_or(30);
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
+            {
+                let saved = self.options.get("custom-fps");
+                let desk = get_builtin_option("poolai-product-name") == "PoolAIDesk";
+                if desk || saved.is_some() {
+                    let cap = if desk {
+                        self.stream_fps() as i32
+                    } else if allow_more {
+                        120
+                    } else {
+                        30
+                    };
+                    let fps = saved
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .filter(|v| (5..=120).contains(v))
+                        .unwrap_or(if desk { cap } else { 30 })
+                        .min(cap);
+                    msg.custom_fps = fps;
+                    *self.custom_fps.lock().unwrap() = Some(fps as _);
                 }
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
         }
         if q != "custom"
             && cfg!(feature = "flutter")
             && get_builtin_option("poolai-product-name") == "PoolAIDesk"
         {
-            let target = self.stream_fps(&q);
+            let target = self.stream_fps();
             msg.custom_fps = target as i32;
             *self.custom_fps.lock().unwrap() = Some(target);
         }

@@ -2,19 +2,19 @@
 //! Arrival rate falls on a static desktop and is not evidence of a slow decoder.
 use std::time::Duration;
 
-pub(crate) fn profile_fps(quality: &str, mode: &str, high_rate: bool) -> usize {
-    let cap = match (quality, mode) {
-        ("low", "weak") => 24,
-        ("low", "ultra") => 120,
-        ("best", _) => 30,
-        ("low" | "balanced" | "", _) => 60,
-        _ => 30,
-    };
+// Legacy image-quality modes no longer override the requested frame limit.
+pub(crate) fn profile_fps(high_rate: bool) -> usize {
     if high_rate {
-        cap
+        120
     } else {
-        cap.min(30)
+        30
     }
+}
+
+// Older Desk versions persisted the implicit balanced default with every peer.
+// A selected mode or custom slider values must win over new defaults.
+pub(crate) fn inherits_stream_defaults(quality: &str, mode: Option<&str>) -> bool {
+    matches!(quality, "" | "balanced") && mode.unwrap_or_default().is_empty()
 }
 
 pub(crate) fn decode_limit(capacity: usize, requested: usize) -> usize {
@@ -118,17 +118,18 @@ pub(crate) fn fallback_mode(
 mod tests {
     use super::*;
     #[test]
-    fn profiles_respect_transport_policy() {
-        for (quality, mode, cap) in [
-            ("balanced", "", 60),
-            ("low", "smooth", 60),
-            ("low", "ultra", 120),
-            ("low", "weak", 24),
-            ("best", "", 30),
-        ] {
-            assert_eq!(profile_fps(quality, mode, true), cap);
-            assert_eq!(profile_fps(quality, mode, false), cap.min(30));
+    fn explicit_peer_preferences_survive_default_changes() {
+        assert!(inherits_stream_defaults("balanced", None));
+        assert!(inherits_stream_defaults("", Some("")));
+        assert!(!inherits_stream_defaults("balanced", Some("smart")));
+        for quality in ["custom", "low", "best"] {
+            assert!(!inherits_stream_defaults(quality, None));
         }
+    }
+    #[test]
+    fn profiles_respect_transport_policy() {
+        assert_eq!(profile_fps(true), 120);
+        assert_eq!(profile_fps(false), 30);
     }
     #[test]
     fn no_relay_penalty_or_static_desktop_feedback_loop() {
